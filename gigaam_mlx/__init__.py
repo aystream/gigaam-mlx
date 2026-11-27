@@ -7,23 +7,34 @@ import mlx.core as mx
 
 from .audio import compute_mel, load_audio
 from .model import GigaAMMLX
+from .timestamps import compute_frame_shift, frames_to_words
 from .transcribe import transcribe_file
+from .vad import GigaAMVADMLX, segment_audio_vad, speech_timestamps
 from .zapformer import CharTokenizer, GigaAMStream, GigaAMv4MLX, V4_E2E_CTC_VOCAB
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "GigaAMMLX",
     "GigaAMv4MLX",
+    "GigaAMVADMLX",
     "GigaAMStream",
     "CharTokenizer",
     "load_audio",
     "compute_mel",
+    "compute_frame_shift",
+    "frames_to_words",
+    "segment_audio_vad",
+    "speech_timestamps",
     "transcribe_file",
     "load_model",
+    "load_vad_model",
     "transcribe",
     "REPOS",
+    "VAD_REPO",
 ]
+
+VAD_REPO = "aystream/GigaAM-VAD-mlx"
 
 REPOS = {
     "ctc": "aystream/GigaAM-v4-e2e-ctc-mlx",
@@ -99,6 +110,19 @@ def _parse_dtype(dtype: Optional[Union[str, mx.Dtype]]) -> mx.Dtype:
     raise ValueError(f"Unsupported dtype '{dtype}'. Use 'float32', 'float16', mx.float32, or mx.float16.")
 
 
+def _cast_weights(weights: dict, dtype: Optional[Union[str, mx.Dtype]]) -> list[tuple[str, mx.array]]:
+    target_mx_dtype = _parse_dtype(dtype)
+    return [
+        (
+            k,
+            v.astype(target_mx_dtype)
+            if mx.issubdtype(v.dtype, mx.floating) and v.dtype != target_mx_dtype
+            else v,
+        )
+        for k, v in weights.items()
+    ]
+
+
 def load_model(
     model_type: str = "ctc",
     repo_id: Optional[str] = None,
@@ -167,19 +191,8 @@ def load_model(
             version = detected_version
             head_type = detected_head
 
-    target_mx_dtype = _parse_dtype(dtype)
-    cast_weights = [
-        (
-            k,
-            v.astype(target_mx_dtype)
-            if mx.issubdtype(v.dtype, mx.floating) and v.dtype != target_mx_dtype
-            else v,
-        )
-        for k, v in weights.items()
-    ]
-
     model = GigaAMv4MLX(model_type=head_type) if version == "v4" else GigaAMMLX(model_type=head_type)
-    model.load_weights(cast_weights)
+    model.load_weights(_cast_weights(weights, dtype))
     mx.eval(model.parameters())
 
     if version == "v4" and head_type == "ctc":
@@ -193,19 +206,115 @@ def load_model(
     return model, tokenizer
 
 
-def transcribe(model, tokenizer, audio_path: str) -> str:
+def load_vad_model(
+    repo_id: Optional[str] = None,
+    dtype: Optional[Union[str, mx.Dtype]] = None,
+) -> GigaAMVADMLX:
+    """Load pure-MLX GigaAM Conformer VAD weights from file, directory, HF repo, or local cache."""
+    import json
+    import os
+
+    candidates = ("weights_vad.safetensors", "weights.safetensors")
+
+    if repo_id is None:
+        cache_dir = os.path.expanduser("~/.cache/gigaam-mlx")
+        cache_hit = (
+            next(
+                (os.path.join(cache_dir, name) for name in candidates if os.path.isfile(os.path.join(cache_dir, name))),
+                None,
+            )
+            if os.path.isdir(cache_dir)
+            else None
+        )
+        if cache_hit is not None:
+            model_dir = cache_dir
+            weights_path = cache_hit
+        else:
+            from huggingface_hub import snapshot_download
+            model_dir = snapshot_download(VAD_REPO)
+            weights_path = next(
+                (os.path.join(model_dir, name) for name in candidates if os.path.isfile(os.path.join(model_dir, name))),
+                None,
+            )
+            if weights_path is None:
+                raise FileNotFoundError(f"VAD weights not found in {model_dir} (checked {candidates})")
+    else:
+        expanded = os.path.expanduser(repo_id)
+        if os.path.isfile(expanded):
+            model_dir = os.path.dirname(expanded) or "."
+            weights_path = expanded
+        elif os.path.isdir(expanded):
+            model_dir = expanded
+            weights_path = next(
+                (os.path.join(model_dir, name) for name in candidates if os.path.isfile(os.path.join(model_dir, name))),
+                None,
+            )
+            if weights_path is None:
+                raise FileNotFoundError(f"VAD weights not found in {model_dir} (checked {candidates})")
+        elif (
+            os.path.isabs(expanded)
+            or repo_id.startswith(("./", "../", "~"))
+            or expanded.endswith(".safetensors")
+        ):
+            raise FileNotFoundError(f"VAD path not found: {repo_id}")
+        else:
+            from huggingface_hub import snapshot_download
+            model_dir = snapshot_download(repo_id)
+            weights_path = next(
+                (os.path.join(model_dir, name) for name in candidates if os.path.isfile(os.path.join(model_dir, name))),
+                None,
+            )
+            if weights_path is None:
+                raise FileNotFoundError(f"VAD weights not found in {model_dir} (checked {candidates})")
+
+    if os.path.basename(weights_path) == "weights.safetensors":
+        cfg_path = os.path.join(model_dir, "config.json")
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = json.load(f)
+            model_type = cfg.get("model_type")
+            if model_type is not None and model_type != "gigaam_vad_mlx":
+                raise ValueError(
+                    f"Directory '{model_dir}' contains model_type={model_type!r}, not 'gigaam_vad_mlx'."
+                )
+
+    weights = mx.load(weights_path)
+    model = GigaAMVADMLX()
+    model.load_weights(_cast_weights(weights, dtype))
+    mx.eval(model.parameters())
+    return model
+
+
+def transcribe(
+    model,
+    tokenizer,
+    audio_path: str,
+    *,
+    batch_size: int = 4,
+    vad: Union[bool, GigaAMVADMLX] = False,
+    vad_model: Optional[str] = None,
+) -> str:
     """
-    Transcribe an audio or video file of any duration (chunked at silence points).
+    Transcribe an audio or video file of any duration.
 
     Args:
         model: GigaAMMLX or GigaAMv4MLX model instance
         tokenizer: SentencePieceProcessor or CharTokenizer
         audio_path: Path to audio/video file (any format ffmpeg supports)
+        batch_size: Number of chunks encoded/decoded in parallel
+        vad: Enable Conformer VAD segmentation (bool or preloaded GigaAMVADMLX)
+        vad_model: Optional path or HF repo ID for VAD weights
 
     Returns:
         Transcribed text
     """
     segments = transcribe_file(
-        audio_path, model=model, tokenizer=tokenizer, verbose=False
+        audio_path,
+        model=model,
+        tokenizer=tokenizer,
+        batch_size=batch_size,
+        vad=vad,
+        vad_model=vad_model,
+        verbose=False,
     )
     return " ".join(s["text"].strip() for s in segments if s["text"].strip())

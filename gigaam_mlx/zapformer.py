@@ -13,10 +13,13 @@ from .model import (
     RNNTDecoder,
     RNNTJoint,
     ctc_greedy_decode,
-    ctc_greedy_decode_step,
+    ctc_greedy_decode_batch,
+    ctc_greedy_decode_step_with_frames,
     rnnt_greedy_decode,
-    rnnt_greedy_decode_step,
+    rnnt_greedy_decode_batch,
+    rnnt_greedy_decode_step_with_frames,
 )
+from .timestamps import frames_to_words, token_to_piece
 
 # Exact 145-character e2e CTC vocabulary from ai-sage/GigaAM-v4 (ctc/config.json)
 V4_E2E_CTC_VOCAB: List[str] = [
@@ -207,14 +210,38 @@ class ZapformerFrontend(nn.Module):
         B, T, F, C = x.shape
         return mx.transpose(x, (0, 1, 3, 2)).reshape(B, T, C * F)
 
-    def __call__(self, x: mx.array) -> Tuple[mx.array, int]:
-        x = mx.expand_dims(x, axis=-1)  # (B, T, 64, 1)
+    def __call__(
+        self, x: mx.array, lengths: Optional[mx.array] = None
+    ) -> Tuple[mx.array, Union[int, mx.array]]:
+        if lengths is None:
+            x = mx.expand_dims(x, axis=-1)  # (B, T, 64, 1)
+            x = nn.silu(self.conv1(mx.pad(x, [(0, 0), (2, 0), (1, 1), (0, 0)])))
+            x = nn.silu(self.conv2(x))
+            x = nn.silu(self.conv3(x))
+            x = self.convnext(x)
+            x = self._flatten_nhwc(x)
+            return self.out(x), x.shape[1]
+
+        cur_len = mx.maximum(lengths.astype(mx.int32), 0)
+        valid = mx.arange(x.shape[1])[None, :] < cur_len[:, None]
+        x = mx.expand_dims(x * valid[..., None].astype(x.dtype), axis=-1)
+
         x = nn.silu(self.conv1(mx.pad(x, [(0, 0), (2, 0), (1, 1), (0, 0)])))
+        x = x * valid[:, :, None, None].astype(x.dtype)
+
         x = nn.silu(self.conv2(x))
+        cur_len = (cur_len + 1) // 2
+        valid = mx.arange(x.shape[1])[None, :] < cur_len[:, None]
+        x = x * valid[:, :, None, None].astype(x.dtype)
+
         x = nn.silu(self.conv3(x))
+        cur_len = (cur_len + 1) // 2
+        valid = mx.arange(x.shape[1])[None, :] < cur_len[:, None]
+        x = x * valid[:, :, None, None].astype(x.dtype)
+
         x = self.convnext(x)
         x = self._flatten_nhwc(x)
-        return self.out(x), x.shape[1]
+        return self.out(x) * valid[..., None].astype(x.dtype), cur_len
 
     def stream_forward(
         self, x: mx.array, length: int, state: ZapformerStreamState
@@ -403,11 +430,12 @@ class ZapformerLayer(nn.Module):
         sin: mx.array,
         valid: mx.array,
         attn_mask: Optional[mx.array],
+        all_masked: Optional[mx.array] = None,
     ) -> mx.array:
         residual = x
         qk = x
         x = x + self.feed_forward1(x)
-        x = x + self.self_attn(qk, x, cos, sin, attn_mask)
+        x = x + self.self_attn(qk, x, cos, sin, attn_mask, all_masked=all_masked)
         if self.conv_module is not None:
             x = x + self.conv_module(x, valid)
         if self.feed_forward2 is not None:
@@ -489,13 +517,14 @@ class ZapformerStack(nn.Module):
         sin: mx.array,
         valid: mx.array,
         attn_mask: Optional[mx.array],
+        all_masked: Optional[mx.array] = None,
     ) -> mx.array:
         residual = x
         x = self.proj(x)
         bypass = self.residual_scales[0] * x
         x = self.input_scale * x
         for i, layer in enumerate(self.layers):
-            x = layer(x, cos, sin, valid, attn_mask)
+            x = layer(x, cos, sin, valid, attn_mask, all_masked=all_masked)
             bypass = bypass + self.residual_scales[i + 1] * x
         return residual + self.proj(bypass, transpose=True)
 
@@ -533,21 +562,35 @@ class ZapformerEncoder(nn.Module):
         ]
         self.out_norm = ScalarRmsNorm()
 
-    def __call__(self, features: mx.array) -> Tuple[mx.array, int]:
-        """Encode mel spectrogram (B, T, 64). Batch items must share exact length (no padding)."""
+    def __call__(
+        self, features: mx.array, lengths: Optional[mx.array] = None
+    ) -> Tuple[mx.array, Union[int, mx.array]]:
+        """Encode mel spectrogram (B, T, 64). Pass `lengths` for variable-length batches."""
         features = features.astype(self.out_norm.scale.dtype)
         B = features.shape[0]
         if features.shape[1] < 1:
-            return mx.zeros((B, self.feat_out, 0), dtype=features.dtype), 0
+            out = mx.zeros((B, self.feat_out, 0), dtype=features.dtype)
+            return (out, 0) if lengths is None else (out, mx.zeros((B,), dtype=mx.int32))
 
-        x, original = self.encoder_embed(features)
+        has_lengths = lengths is not None
+        if has_lengths:
+            if not isinstance(lengths, mx.array):
+                lengths = mx.array(lengths, dtype=mx.int32)
+            x, out_lengths = self.encoder_embed(features, lengths=lengths)
+        else:
+            x, original = self.encoder_embed(features)
+
+        original_t = x.shape[1]
         max_ds = max(self.downsampling_factor)
-        pad_t = (-original) % max_ds
+        pad_t = (-original_t) % max_ds
         if pad_t > 0:
             x = mx.pad(x, [(0, 0), (0, pad_t), (0, 0)])
 
         T_pad = x.shape[1]
-        valid_full = mx.arange(T_pad)[None, :] < original
+        if has_lengths:
+            valid_full = mx.arange(T_pad)[None, :] < out_lengths[:, None]
+        else:
+            valid_full = mx.arange(T_pad)[None, :] < original_t
 
         for ds, qdim, stack in zip(self.downsampling_factor, self.qdims, self.encoders):
             if ds > 1:
@@ -555,12 +598,17 @@ class ZapformerEncoder(nn.Module):
             x = x.reshape(B, -1, x.shape[-1] * ds)
             valid = valid_full[:, ::ds]
             cos, sin = create_zapformer_rope(x.shape[1], qdim)
-            attn_mask = valid[:, None, None, :] if (pad_t > 0 and ds == 1) else None
-            x = stack(x, cos, sin, valid, attn_mask)
+            if has_lengths:
+                all_masked = (~mx.any(valid, axis=-1, keepdims=True))[:, None, :, None]
+                attn_mask = valid[:, None, None, :]
+            else:
+                all_masked = None
+                attn_mask = valid[:, None, None, :] if (pad_t > 0 and ds == 1) else None
+            x = stack(x, cos, sin, valid, attn_mask, all_masked=all_masked)
             x = x.reshape(B, -1, x.shape[-1] // ds)
 
-        out = self.out_norm(x[:, :original, :])
-        return mx.transpose(out, (0, 2, 1)), original
+        out = self.out_norm(x[:, :original_t, :])
+        return mx.transpose(out, (0, 2, 1)), (out_lengths if has_lengths else original_t)
 
     def create_stream_state(
         self, chunk_size: int, left_context: int = STREAMING_LEFT_CONTEXT
@@ -648,6 +696,7 @@ class GigaAMStream:
         model: "GigaAMv4MLX",
         tokenizer,
         future_context_ms: int = 320,
+        word_timestamps: bool = False,
     ):
         if future_context_ms not in STREAMING_CONTEXTS_MS:
             raise ValueError(
@@ -656,6 +705,7 @@ class GigaAMStream:
         self.model = model
         self.tokenizer = tokenizer
         self.future_context_ms = future_context_ms
+        self.word_timestamps = word_timestamps
         self._chunk_size = future_context_ms // FRAME_SHIFT_MS
         self.reset()
 
@@ -664,8 +714,14 @@ class GigaAMStream:
             self._chunk_size, STREAMING_LEFT_CONTEXT
         )
         self._wave = np.empty(0, dtype=np.float32)
+        self._samples = 0
         self._tokens: List[int] = []
+        self._token_frames: List[int] = []
+        self._frame_offset = 0
         self._published = ""
+        self._published_words = 0
+        self._words: List[dict] = []
+        self._last_words: List[dict] = []
         self._finished = False
 
         # CTC decoder state
@@ -680,6 +736,16 @@ class GigaAMStream:
     @property
     def text(self) -> str:
         return self._published
+
+    @property
+    def words(self) -> List[dict]:
+        """All committed words emitted so far with start/end timestamps in seconds."""
+        return list(self._words)
+
+    @property
+    def last_words(self) -> List[dict]:
+        """Newly committed words from the most recent transcribe_partial/flush call."""
+        return list(self._last_words)
 
     def _packet_mel(self, pcm_chunk: Union[np.ndarray, mx.array, Sequence[float]]) -> mx.array:
         if isinstance(pcm_chunk, mx.array):
@@ -697,6 +763,7 @@ class GigaAMStream:
         if arr.ndim != 1:
             raise ValueError(f"Expected 1D mono PCM chunk, got shape {arr.shape}")
         if arr.size > 0:
+            self._samples += arr.size
             self._wave = np.concatenate([self._wave, arr]) if self._wave.size else arr.copy()
 
         frames = max(0, (self._wave.size - WIN_LENGTH) // HOP_LENGTH + 1)
@@ -708,11 +775,20 @@ class GigaAMStream:
         self._wave = self._wave[frames * HOP_LENGTH :].copy()
         return mx.array(mel[np.newaxis])
 
+    def _word_boundary_token_count(self) -> int:
+        count = len(self._tokens)
+        for index in range(count - 1, -1, -1):
+            piece = token_to_piece(self.tokenizer, self._tokens[index])
+            if piece == " " or piece.startswith("\u2581"):
+                return index + 1 if piece == " " else index
+        return 0
+
     def transcribe_partial(
         self, pcm_chunk: Union[np.ndarray, mx.array], final: bool = False
     ) -> str:
         """Feed 16 kHz mono float32 PCM audio and return newly decoded text."""
         if self._finished:
+            self._last_words = []
             return ""
 
         mel_mx = self._packet_mel(pcm_chunk)
@@ -721,7 +797,7 @@ class GigaAMStream:
         )
         if seq_len > 0:
             if self.model.model_type == "ctc":
-                new_tokens, self._ctc_prev = ctc_greedy_decode_step(
+                new_tokens, new_frames, self._ctc_prev = ctc_greedy_decode_step_with_frames(
                     self.model.head,
                     encoded,
                     seq_len,
@@ -731,11 +807,12 @@ class GigaAMStream:
             else:
                 (
                     new_tokens,
+                    new_frames,
                     self._rnnt_last_label,
                     self._rnnt_state,
                     self._rnnt_pred_p,
                     self._rnnt_new_state,
-                ) = rnnt_greedy_decode_step(
+                ) = rnnt_greedy_decode_step_with_frames(
                     self.model.decoder,
                     self.model.joint,
                     encoded,
@@ -746,11 +823,38 @@ class GigaAMStream:
                     new_state=self._rnnt_new_state,
                 )
             self._tokens.extend(new_tokens)
+            self._token_frames.extend(f + self._frame_offset for f in new_frames)
+            self._frame_offset += seq_len
 
         self._finished = final
-        full_text = self.tokenizer.decode(self._tokens)
-        if not final:
-            full_text = full_text.rstrip("\ufffd")
+        if self.word_timestamps:
+            count = len(self._tokens) if final else self._word_boundary_token_count()
+            all_words = frames_to_words(
+                self.tokenizer,
+                self._tokens[:count],
+                self._token_frames[:count],
+                FRAME_SHIFT_MS / 1000.0,
+            )
+            raw_new_words = all_words[self._published_words :]
+            self._published_words += len(raw_new_words)
+            audio_dur = self._samples / SAMPLE_RATE
+            formatted: List[dict] = []
+            for w in raw_new_words:
+                start_sec = round(w["start"], 3)
+                end_sec = round(w["end"], 3)
+                if final:
+                    end_sec = min(end_sec, audio_dur)
+                    start_sec = min(start_sec, end_sec)
+                formatted.append({"text": w["text"], "start": start_sec, "end": end_sec})
+            self._last_words = formatted
+            self._words.extend(formatted)
+            full_text = self.tokenizer.decode(self._tokens[:count])
+        else:
+            self._last_words = []
+            full_text = self.tokenizer.decode(self._tokens)
+            if not final:
+                full_text = full_text.rstrip("\ufffd")
+
         delta = full_text[len(self._published) :]
         self._published = full_text
         return delta
@@ -788,9 +892,11 @@ class GigaAMv4MLX(nn.Module):
         else:
             raise ValueError(f"Unknown model_type: {model_type}. Use 'ctc' or 'rnnt'.")
 
-    def encode(self, features: mx.array) -> Tuple[mx.array, int]:
+    def encode(
+        self, features: mx.array, lengths: Optional[mx.array] = None
+    ) -> Tuple[mx.array, Union[int, mx.array]]:
         """Run Zapformer encoder in full-context mode. Input: (B, T, 64) mel spectrogram."""
-        return self.encoder(features)
+        return self.encoder(features, lengths=lengths)
 
     def decode(self, encoded: mx.array, seq_len: int) -> List[int]:
         """Decode using the model's head (CTC or RNNT)."""
@@ -798,11 +904,40 @@ class GigaAMv4MLX(nn.Module):
             return ctc_greedy_decode(self.head, encoded, seq_len, self.num_classes - 1)
         return rnnt_greedy_decode(self.decoder, self.joint, encoded, seq_len)
 
+    def decode_with_timestamps(
+        self, encoded: mx.array, seq_len: int
+    ) -> Tuple[List[int], List[int]]:
+        """Decode (batch=1) returning (token_ids, token_frames)."""
+        if self.model_type == "ctc":
+            tokens, frames, _ = ctc_greedy_decode_step_with_frames(
+                self.head, encoded, seq_len, self.num_classes - 1, self.num_classes - 1
+            )
+            return tokens, frames
+        tokens, frames, _, _, _, _ = rnnt_greedy_decode_step_with_frames(
+            self.decoder, self.joint, encoded, seq_len
+        )
+        return tokens, frames
+
+    def decode_batch(
+        self, encoded: mx.array, seq_lens: Sequence[int]
+    ) -> List[Tuple[List[int], List[int]]]:
+        """Decode a batch returning (token_ids, token_frames) per sample."""
+        if self.model_type == "ctc":
+            return ctc_greedy_decode_batch(
+                self.head, encoded, seq_lens, self.num_classes - 1
+            )
+        return rnnt_greedy_decode_batch(self.decoder, self.joint, encoded, seq_lens)
+
     def create_stream(
-        self, tokenizer, future_context_ms: int = 320
+        self, tokenizer, future_context_ms: int = 320, word_timestamps: bool = False
     ) -> GigaAMStream:
         """Create a stateful streaming recognizer for 16 kHz mono PCM chunks."""
-        return GigaAMStream(self, tokenizer, future_context_ms=future_context_ms)
+        return GigaAMStream(
+            self,
+            tokenizer,
+            future_context_ms=future_context_ms,
+            word_timestamps=word_timestamps,
+        )
 
     def ctc_decode(self, encoded: mx.array, seq_len: int) -> List[int]:
         return ctc_greedy_decode(self.head, encoded, seq_len, self.num_classes - 1)

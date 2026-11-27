@@ -5,9 +5,11 @@ GigaAM-v3 conversion requires: pip install gigaam-mlx[convert]
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
+from typing import Optional
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
@@ -208,8 +210,8 @@ def _conv1d_weights(w) -> np.ndarray:
     return w.permute(0, 2, 1).detach().cpu().numpy()
 
 
-def convert_encoder(pt_state: dict) -> dict:
-    """Convert v3 Conformer encoder weights."""
+def convert_encoder(pt_state: dict, n_layers: int = 16) -> dict:
+    """Convert Conformer encoder weights (v3 ASR or VAD)."""
     weights = {}
 
     # Pre-encode (2x Conv1d subsampling)
@@ -219,8 +221,8 @@ def convert_encoder(pt_state: dict) -> dict:
         weights[f"{mlx_pfx}.weight"] = _conv1d_weights(pt_state[f"{pt_pfx}.weight"])
         weights[f"{mlx_pfx}.bias"] = pt_state[f"{pt_pfx}.bias"].detach().cpu().numpy()
 
-    # 16 Conformer layers
-    for layer_idx in range(16):
+    # Conformer layers
+    for layer_idx in range(n_layers):
         pt = f"encoder.layers.{layer_idx}"
         mlx = f"encoder.layers.{layer_idx}"
 
@@ -355,12 +357,171 @@ def convert_v3_model(model_name: str, output_dir: str) -> None:
     print(f"Done! {len(mlx_weights)} tensors, {total:,} parameters")
 
 
+def _download_vad_checkpoint(cache_dir: Optional[str] = None) -> str:
+    """Download and checksum-verify upstream GigaAM vad.ckpt."""
+    import ssl
+    import urllib.request
+    import certifi
+
+    from .vad import VAD_CKPT_MD5, VAD_CKPT_URL
+
+    if cache_dir is None:
+        cache_dir = os.path.expanduser("~/.cache/gigaam-mlx")
+    os.makedirs(cache_dir, exist_ok=True)
+    ckpt_path = os.path.join(cache_dir, "vad.ckpt")
+
+    def md5_hex(path: str) -> str:
+        h = hashlib.md5()
+        with open(path, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+        return h.hexdigest()
+
+    if os.path.exists(ckpt_path):
+        if md5_hex(ckpt_path) == VAD_CKPT_MD5:
+            return ckpt_path
+        os.remove(ckpt_path)
+
+    tmp_path = ckpt_path + ".tmp"
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    print(f"Downloading {VAD_CKPT_URL}...")
+    try:
+        with (
+            urllib.request.urlopen(VAD_CKPT_URL, context=ctx, timeout=60) as src,
+            open(tmp_path, "wb") as dst,
+        ):
+            shutil.copyfileobj(src, dst)
+        os.replace(tmp_path, ckpt_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+    actual = md5_hex(ckpt_path)
+    if actual != VAD_CKPT_MD5:
+        os.remove(ckpt_path)
+        raise RuntimeError(
+            f"VAD checkpoint MD5 mismatch: got {actual}, expected {VAD_CKPT_MD5}"
+        )
+    return ckpt_path
+
+
+def _validate_vad_encoder_cfg(enc_cfg: dict) -> int:
+    """Ensure PyTorch VAD encoder config matches hardcoded GigaAMVADMLX architecture."""
+    rope_base = int(enc_cfg.get("rope_base") or enc_cfg["pos_emb_max_len"])
+    checks = [
+        ("conv_norm_type", enc_cfg.get("conv_norm_type", "batch_norm"), "layer_norm"),
+        ("self_attention_model", enc_cfg.get("self_attention_model", "rotary"), "rotary"),
+        ("subsampling", enc_cfg.get("subsampling", "conv1d"), "conv1d"),
+        ("subsampling_factor", int(enc_cfg.get("subsampling_factor", 4)), 4),
+        ("apply_rope_before_projections", enc_cfg.get("apply_rope_before_projections", True), True),
+        ("feat_in", int(enc_cfg["feat_in"]), 64),
+        ("n_layers", int(enc_cfg["n_layers"]), 5),
+        ("d_model", int(enc_cfg["d_model"]), 128),
+        ("n_heads", int(enc_cfg["n_heads"]), 4),
+        ("ff_expansion_factor", int(enc_cfg["ff_expansion_factor"]), 2),
+        ("conv_kernel_size", int(enc_cfg["conv_kernel_size"]), 15),
+        ("subs_kernel_size", int(enc_cfg["subs_kernel_size"]), 3),
+        ("rope_base", rope_base, 10000),
+    ]
+    mismatches = [
+        f"{name}={actual!r} (expected {expected!r})"
+        for name, actual, expected in checks
+        if actual != expected
+    ]
+    if mismatches:
+        raise ValueError("Incompatible VAD encoder config: " + ", ".join(mismatches))
+    return rope_base
+
+
+def convert_vad_model(
+    output_dir: str = ".",
+    ckpt_path: Optional[str] = None,
+    filename: str = "weights.safetensors",
+) -> str:
+    """Convert GigaAM Conformer VAD PyTorch checkpoint to MLX safetensors."""
+    import torch
+
+    from .vad import (
+        GigaAMVADMLX,
+        VAD_CKPT_MD5,
+        VAD_STEP_SEC,
+        VAD_WINDOW_SEC,
+    )
+
+    if ckpt_path is None:
+        ckpt_path = _download_vad_checkpoint()
+
+    print(f"Loading PyTorch GigaAM VAD from {ckpt_path}...")
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    pt_state = ckpt["state_dict"]
+    enc_cfg = ckpt["cfg"]["encoder"]
+    rope_base = _validate_vad_encoder_cfg(enc_cfg)
+    n_layers = int(enc_cfg["n_layers"])
+
+    print("Converting VAD Conformer + head weights...")
+    weights = convert_encoder(pt_state, n_layers=n_layers)
+    weights.update(convert_ctc_head(pt_state))
+    mlx_weights = {k: mx.array(v) for k, v in weights.items()}
+
+    # Validate 1:1 parameter and shape alignment with GigaAMVADMLX
+    ref_model = GigaAMVADMLX()
+    expected = dict(tree_flatten(ref_model.parameters()))
+    missing = set(expected.keys()) - set(mlx_weights.keys())
+    extra = set(mlx_weights.keys()) - set(expected.keys())
+    if missing or extra:
+        raise RuntimeError(
+            f"Converted VAD weights mismatch! Missing: {sorted(missing)}, Extra: {sorted(extra)}"
+        )
+    for k, exp_arr in expected.items():
+        if mlx_weights[k].shape != exp_arr.shape:
+            raise RuntimeError(
+                f"Shape mismatch for {k}: got {mlx_weights[k].shape}, expected {exp_arr.shape}"
+            )
+
+    os.makedirs(output_dir, exist_ok=True)
+    out_path = os.path.join(output_dir, filename)
+    print(f"Saving to {out_path}...")
+    mx.save_safetensors(out_path, mlx_weights)
+
+    if filename == "weights.safetensors":
+        config_out = {
+            "model_type": "gigaam_vad_mlx",
+            "architecture": "conformer",
+            "framework": "mlx",
+            "source_md5": VAD_CKPT_MD5,
+            "encoder": {
+                "feat_in": int(enc_cfg["feat_in"]),
+                "n_layers": n_layers,
+                "d_model": int(enc_cfg["d_model"]),
+                "n_heads": int(enc_cfg["n_heads"]),
+                "ff_expansion_factor": int(enc_cfg["ff_expansion_factor"]),
+                "conv_kernel_size": int(enc_cfg["conv_kernel_size"]),
+                "subs_kernel_size": int(enc_cfg["subs_kernel_size"]),
+                "subsampling_factor": int(enc_cfg["subsampling_factor"]),
+                "rope_base": rope_base,
+            },
+            "vad": {
+                "window_sec": VAD_WINDOW_SEC,
+                "step_sec": VAD_STEP_SEC,
+            },
+            "total_parameters": sum(v.size for v in mlx_weights.values()),
+        }
+        with open(os.path.join(output_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(config_out, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+
+    total = sum(v.size for v in mlx_weights.values())
+    print(f"Done! {len(mlx_weights)} tensors, {total:,} parameters")
+    return out_path
+
+
 def main():
     parser = argparse.ArgumentParser(description="Convert GigaAM weights → MLX")
     parser.add_argument(
         "--model",
         default="v4_e2e_ctc",
-        choices=["v4_e2e_ctc", "v4_e2e_rnnt", "v3_e2e_ctc", "v3_e2e_rnnt"],
+        choices=["v4_e2e_ctc", "v4_e2e_rnnt", "v3_e2e_ctc", "v3_e2e_rnnt", "vad"],
         help="GigaAM model name (default: v4_e2e_ctc)",
     )
     parser.add_argument(
@@ -368,10 +529,17 @@ def main():
         default=".",
         help="Output directory for weights, config, and tokenizer",
     )
+    parser.add_argument(
+        "--filename",
+        default="weights.safetensors",
+        help="Output weights filename for --model vad (default: weights.safetensors)",
+    )
     args = parser.parse_args()
 
     if args.model.startswith("v4_"):
         convert_v4_model(args.model, args.output_dir)
+    elif args.model == "vad":
+        convert_vad_model(output_dir=args.output_dir, filename=args.filename)
     else:
         convert_v3_model(args.model, args.output_dir)
 

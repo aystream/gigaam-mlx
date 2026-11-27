@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gigaam-mlx"
-version = "0.2.1"
-description = "Fast Russian & English speech recognition on Apple Silicon — MLX port of GigaAM-v4 (Zapformer, full-context + streaming) & v3"
+version = "0.3.0"
+description = "Fast Russian & English speech recognition on Apple Silicon — MLX port of GigaAM-v4 (Zapformer, full-context + streaming), v3, and Conformer VAD"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -23,13 +23,12 @@ classifiers = [
 dependencies = [
     "mlx>=0.25",
     "numpy",
-    "librosa>=0.10",
     "sentencepiece",
     "huggingface_hub",
 ]
 
 [project.optional-dependencies]
-convert = ["torch>=2.5", "gigaam"]
+convert = ["torch>=2.5", "certifi", "gigaam"]
 
 [project.scripts]
 gigaam-mlx = "gigaam_mlx.transcribe:main"
@@ -40,6 +39,7 @@ Homepage = "https://github.com/aystream/gigaam-mlx"
 "Model Weights (v4 RNNT)" = "https://huggingface.co/aystream/GigaAM-v4-e2e-rnnt-mlx"
 "Model Weights (v3 CTC)" = "https://huggingface.co/aystream/GigaAM-v3-e2e-ctc-mlx"
 "Model Weights (v3 RNNT)" = "https://huggingface.co/aystream/GigaAM-v3-e2e-rnnt-mlx"
+"Model Weights (VAD)" = "https://huggingface.co/aystream/GigaAM-VAD-mlx"
 "Original Model" = "https://github.com/salute-developers/GigaAM"
 
 [tool.setuptools.packages.find]
