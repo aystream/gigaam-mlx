@@ -1,4 +1,4 @@
-"""GigaAM v3 e2e — Conformer encoder + CTC/RNNT head on Apple MLX."""
+"""GigaAM v3 e2e — Conformer encoder + shared CTC/RNNT greedy decoding on Apple MLX."""
 
 import math
 from typing import List, Optional, Tuple
@@ -30,8 +30,8 @@ def _apply_rotary(
 ) -> Tuple[mx.array, mx.array]:
     """Apply RoPE to q, k. Input shape: (T, B, H, D)."""
     T = q.shape[0]
-    cos = cos[:T, None, None, :]
-    sin = sin[:T, None, None, :]
+    cos = cos[:T, None, None, :].astype(q.dtype)
+    sin = sin[:T, None, None, :].astype(q.dtype)
     return q * cos + _rotate_half(q) * sin, k * cos + _rotate_half(k) * sin
 
 
@@ -172,6 +172,7 @@ class ConformerEncoder(nn.Module):
         self.rope_dim = d_model // n_heads
 
     def __call__(self, features: mx.array) -> Tuple[mx.array, int]:
+        features = features.astype(self.pre_encode.conv1.weight.dtype)
         x, seq_len = self.pre_encode(features)
         cos, sin = create_rotary_pe(seq_len, self.rope_dim)
         for layer in self.layers:
@@ -187,7 +188,7 @@ class CTCHead(nn.Module):
         self.decoder_layers = nn.Conv1d(feat_in, num_classes, kernel_size=1)
 
     def __call__(self, encoder_output: mx.array) -> mx.array:
-        x = mx.transpose(encoder_output, (0, 2, 1))
+        x = mx.transpose(encoder_output.astype(self.decoder_layers.weight.dtype), (0, 2, 1))
         logits = self.decoder_layers(x)
         return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
 
@@ -208,7 +209,7 @@ class RNNTDecoder(nn.Module):
         if x is not None:
             emb = self.embed(x)
         else:
-            emb = mx.zeros((1, 1, self.pred_hidden))
+            emb = mx.zeros((1, 1, self.pred_hidden), dtype=self.embed.weight.dtype)
         if state is not None:
             h, c = state
             all_hidden, all_cell = self.lstm(emb, h, c)
@@ -235,7 +236,108 @@ class RNNTJoint(nn.Module):
         return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
 
 
-# ── Full Model ──────────────────────────────────────────────────
+# ── Shared Greedy Decoding Helpers (v3 & v4, offline & stream) ──
+
+def ctc_greedy_decode_step(
+    head: CTCHead,
+    encoded: mx.array,
+    seq_len: int,
+    blank_id: int,
+    prev: int,
+) -> Tuple[List[int], int]:
+    """Run vectorized CTC argmax (batch=1) and collapse repeats across chunk boundaries."""
+    if encoded.shape[0] != 1:
+        raise ValueError(f"Greedy decoding expects batch size 1, got {encoded.shape[0]}")
+    if seq_len <= 0:
+        return [], prev
+    x = mx.transpose(encoded[:, :, :seq_len].astype(head.decoder_layers.weight.dtype), (0, 2, 1))
+    logits = head.decoder_layers(x)
+    labels = mx.argmax(logits[0], axis=-1)
+    mx.eval(labels)
+
+    token_ids: List[int] = []
+    for tok in labels.tolist():
+        if tok != blank_id and tok != prev:
+            token_ids.append(tok)
+        prev = tok
+    return token_ids, prev
+
+
+def ctc_greedy_decode(
+    head: CTCHead, encoded: mx.array, seq_len: int, blank_id: int
+) -> List[int]:
+    """CTC greedy decoding — fully vectorized."""
+    tokens, _ = ctc_greedy_decode_step(head, encoded, seq_len, blank_id, blank_id)
+    return tokens
+
+
+def rnnt_greedy_decode_step(
+    decoder: RNNTDecoder,
+    joint: RNNTJoint,
+    encoded: mx.array,
+    seq_len: int,
+    max_symbols: int = 10,
+    last_label: Optional[int] = None,
+    state: Optional[Tuple[mx.array, mx.array]] = None,
+    pred_p: Optional[mx.array] = None,
+    new_state: Optional[Tuple[mx.array, mx.array]] = None,
+) -> Tuple[
+    List[int],
+    Optional[int],
+    Optional[Tuple[mx.array, mx.array]],
+    Optional[mx.array],
+    Optional[Tuple[mx.array, mx.array]],
+]:
+    """RNNT greedy decoding (batch=1) with cached encoder & predictor projections."""
+    if encoded.shape[0] != 1:
+        raise ValueError(f"Greedy decoding expects batch size 1, got {encoded.shape[0]}")
+    if seq_len <= 0:
+        return [], last_label, state, pred_p, new_state
+
+    blank_id = decoder.blank_id
+    enc_frames = encoded[0, :, :seq_len].T.astype(joint.enc_proj.weight.dtype)
+    enc_proj = joint.enc_proj(enc_frames)
+    mx.eval(enc_proj)
+
+    tokens: List[int] = []
+    for t in range(seq_len):
+        enc_t = enc_proj[t]
+        symbols = 0
+        while symbols < max_symbols:
+            if pred_p is None:
+                x_tok = mx.array([[last_label]]) if last_label is not None else None
+                g, new_state = decoder.predict(x_tok, state)
+                pred_p = joint.pred_proj(g)[0, 0]
+                mx.eval(pred_p, new_state[0], new_state[1])
+
+            logits = joint.out(nn.relu(enc_t + pred_p))
+            k = int(mx.argmax(logits).item())
+            if k == blank_id:
+                break
+            tokens.append(k)
+            last_label = k
+            state = new_state
+            pred_p = None
+            symbols += 1
+
+    return tokens, last_label, state, pred_p, new_state
+
+
+def rnnt_greedy_decode(
+    decoder: RNNTDecoder,
+    joint: RNNTJoint,
+    encoded: mx.array,
+    seq_len: int,
+    max_symbols: int = 10,
+) -> List[int]:
+    """RNNT greedy decoding for a standalone chunk."""
+    tokens, _, _, _, _ = rnnt_greedy_decode_step(
+        decoder, joint, encoded, seq_len, max_symbols=max_symbols
+    )
+    return tokens
+
+
+# ── Full Model (v3) ─────────────────────────────────────────────
 
 CTC_CLASSES = 257
 RNNT_CLASSES = 1025
@@ -274,52 +376,9 @@ class GigaAMMLX(nn.Module):
     def decode(self, encoded: mx.array, seq_len: int) -> List[int]:
         """Decode using the model's head (CTC or RNNT)."""
         if self.model_type == "ctc":
-            return self._ctc_decode(encoded, seq_len)
-        return self._rnnt_decode(encoded, seq_len)
-
-    def _ctc_decode(self, encoded: mx.array, seq_len: int) -> List[int]:
-        """CTC greedy decoding — fully vectorized."""
-        log_probs = self.head(encoded)
-        labels = mx.argmax(log_probs[0, :seq_len, :], axis=-1)
-        mx.eval(labels)
-
-        blank_id = self.num_classes - 1
-        token_ids = []
-        prev = blank_id
-        for tok in labels.tolist():
-            if tok != blank_id and tok != prev:
-                token_ids.append(tok)
-            prev = tok
-        return token_ids
-
-    def _rnnt_decode(
-        self, encoded: mx.array, seq_len: int, max_symbols: int = 10
-    ) -> List[int]:
-        """RNNT greedy decoding (sequential)."""
-        enc = encoded[0]  # (C, T)
-        blank_id = self.decoder.blank_id
-        hyp: List[int] = []
-        state: Optional[Tuple[mx.array, mx.array]] = None
-        last_label: Optional[mx.array] = None
-
-        for t in range(seq_len):
-            f = enc[:, t:t + 1].T
-            f = mx.expand_dims(f, axis=0) if f.ndim == 2 else f
-            not_blank = True
-            symbols = 0
-            while not_blank and symbols < max_symbols:
-                g, new_state = self.decoder.predict(last_label, state)
-                logits = self.joint(f, g)
-                k = mx.argmax(logits[0, 0, 0, :]).item()
-                if k == blank_id:
-                    not_blank = False
-                else:
-                    hyp.append(int(k))
-                    state = new_state
-                    last_label = mx.array([[hyp[-1]]])
-                    symbols += 1
-        return hyp
+            return ctc_greedy_decode(self.head, encoded, seq_len, self.num_classes - 1)
+        return rnnt_greedy_decode(self.decoder, self.joint, encoded, seq_len)
 
     # Keep backward compat
     def ctc_decode(self, encoded: mx.array, seq_len: int) -> List[int]:
-        return self._ctc_decode(encoded, seq_len)
+        return ctc_greedy_decode(self.head, encoded, seq_len, self.num_classes - 1)

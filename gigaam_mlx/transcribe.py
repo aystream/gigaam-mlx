@@ -3,13 +3,27 @@
 import argparse
 import os
 import time
-from typing import Optional
+from typing import Optional, Union
 
 import mlx.core as mx
 import numpy as np
 
-from .audio import compute_mel, load_audio, split_audio
+from .audio import WIN_LENGTH, compute_mel, load_audio, split_audio
 from .model import GigaAMMLX
+from .zapformer import GigaAMv4MLX
+
+MODEL_CHOICES = [
+    "ctc",
+    "rnnt",
+    "v4_ctc",
+    "v4_rnnt",
+    "v3_ctc",
+    "v3_rnnt",
+    "v4_e2e_ctc",
+    "v4_e2e_rnnt",
+    "v3_e2e_ctc",
+    "v3_e2e_rnnt",
+]
 
 
 def format_srt_time(seconds: float) -> str:
@@ -33,10 +47,11 @@ def write_srt(segments: list[dict], path: str):
 
 def transcribe_file(
     audio_path: str,
-    model: Optional[GigaAMMLX] = None,
+    model: Optional[Union[GigaAMMLX, GigaAMv4MLX]] = None,
     tokenizer=None,
     model_type: str = "ctc",
     repo_id: Optional[str] = None,
+    dtype: Optional[Union[str, mx.Dtype]] = None,
     verbose: bool = True,
 ) -> list[dict]:
     """
@@ -46,8 +61,9 @@ def transcribe_file(
         audio_path: Path to audio/video file
         model: Pre-loaded model (loads from HF if None)
         tokenizer: Pre-loaded tokenizer
-        model_type: "ctc" (fast) or "rnnt" (higher quality)
+        model_type: Model variant or alias ("ctc", "rnnt", "v4_ctc", "v3_ctc", etc.)
         repo_id: HuggingFace repo ID (auto-selected if None)
+        dtype: Optional runtime compute dtype ("float32" or "float16")
         verbose: Print progress
 
     Returns:
@@ -59,7 +75,7 @@ def transcribe_file(
 
     if model is None or tokenizer is None:
         from . import load_model
-        model, tokenizer = load_model(model_type=model_type, repo_id=repo_id)
+        model, tokenizer = load_model(model_type=model_type, repo_id=repo_id, dtype=dtype)
 
     log(f"Loading audio: {os.path.basename(audio_path)}")
     audio = load_audio(audio_path)
@@ -72,6 +88,8 @@ def transcribe_file(
     segments = []
     for i, chunk in enumerate(chunks):
         chunk_audio = audio[chunk["start_sample"]:chunk["end_sample"]]
+        if len(chunk_audio) < WIN_LENGTH:
+            continue
         mel = compute_mel(chunk_audio)
         mel_mx = mx.array(mel[np.newaxis])
 
@@ -106,12 +124,20 @@ def main():
     )
     parser.add_argument("input", help="Path to audio or video file")
     parser.add_argument(
-        "--model-type", default="ctc", choices=["ctc", "rnnt"],
-        help="Model variant: ctc (fast) or rnnt (higher quality)",
+        "--model-type",
+        default="ctc",
+        choices=MODEL_CHOICES,
+        help="Model variant (default: ctc -> GigaAM-v4 e2e CTC)",
     )
     parser.add_argument("--output-dir", default=None, help="Output directory")
     parser.add_argument("--model", default=None, help="HF repo ID or local model path")
     parser.add_argument("--format", choices=["srt", "txt", "both"], default="both")
+    parser.add_argument(
+        "--dtype",
+        choices=["float32", "float16"],
+        default=None,
+        help="Runtime compute dtype (default: float32)",
+    )
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()
 
@@ -127,6 +153,7 @@ def main():
         input_path,
         model_type=args.model_type,
         repo_id=args.model,
+        dtype=args.dtype,
         verbose=not args.quiet,
     )
 

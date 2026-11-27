@@ -1,38 +1,50 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 230">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 290">
   <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
-    .title { font-size: 14px; font-weight: 600; fill: #24292f; }
-    .label { font-size: 12px; fill: #24292f; }
-    .value { font-size: 11px; fill: #fff; font-weight: 600; }
-    .note { font-size: 10px; fill: #656d76; }
+    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+    .title { font-size: 14px; font-weight: 700; fill: #1f2328; }
+    .subtitle { font-size: 11px; fill: #656d76; }
+    .label { font-size: 12px; fill: #1f2328; font-weight: 500; }
+    .label-bold { font-size: 12px; fill: #1f2328; font-weight: 700; }
+    .val { font-size: 11px; fill: #1f2328; font-weight: 600; }
+    .val-accent { font-size: 11px; fill: #1a7f37; font-weight: 700; }
+    .note { font-size: 9.5px; fill: #656d76; }
   </style>
 
-  <text x="16" y="24" class="title">Inference speed — 20s audio chunk on M2 Max</text>
+  <rect x="0.5" y="0.5" width="679" height="289" rx="10" fill="#ffffff" stroke="#d0d7de"/>
 
-  <!-- MLX CTC -->
-  <text x="16" y="56" class="label">MLX CTC (this)</text>
-  <rect x="140" y="42" width="16" height="20" rx="4" fill="#1a7f37"/>
-  <text x="162" y="56" class="value" fill="#1a7f37">0.06s</text>
+  <text x="20" y="30" class="title">Inference speed on Apple Silicon (M2 Max, FP32)</text>
+  <text x="20" y="48" class="subtitle">19s dense Russian speech chunk (295 chars, avg of 3 warmed-up runs) · lower is better</text>
 
-  <!-- MLX RNNT -->
-  <text x="16" y="86" class="label">MLX RNNT (this)</text>
-  <rect x="140" y="72" width="57" height="20" rx="4" fill="#1a7f37"/>
-  <text x="148" y="86" class="value">0.26s</text>
+  <!-- MLX v4 CTC -->
+  <text x="20" y="90" class="label-bold">MLX v4 CTC (this)</text>
+  <rect x="175" y="76" width="31" height="20" rx="4" fill="#1a7f37"/>
+  <text x="214" y="90" class="val-accent">0.043s (~440x realtime)</text>
 
-  <!-- PyTorch MPS RNNT -->
-  <text x="16" y="116" class="label">PyTorch MPS</text>
-  <rect x="140" y="102" width="166" height="20" rx="4" fill="#0969da"/>
-  <text x="148" y="116" class="value">0.76s</text>
+  <!-- MLX v3 CTC -->
+  <text x="20" y="120" class="label">MLX v3 CTC (this)</text>
+  <rect x="175" y="106" width="39" height="20" rx="4" fill="#4ac26b"/>
+  <text x="222" y="120" class="val">0.054s (~349x realtime)</text>
 
-  <!-- PyTorch CPU RNNT -->
-  <text x="16" y="146" class="label">PyTorch CPU</text>
-  <rect x="140" y="132" width="247" height="20" rx="4" fill="#6e7781"/>
-  <text x="148" y="146" class="value">1.13s</text>
+  <!-- MLX v4 RNNT -->
+  <text x="20" y="150" class="label-bold">MLX v4 RNNT (this)</text>
+  <rect x="175" y="136" width="145" height="20" rx="4" fill="#1a7f37"/>
+  <text x="328" y="150" class="val-accent">0.203s (~94x realtime)</text>
 
-  <!-- ONNX CPU -->
-  <text x="16" y="176" class="label">ONNX CPU</text>
-  <rect x="140" y="162" width="362" height="20" rx="4" fill="#9a6700"/>
-  <text x="148" y="176" class="value">1.66s</text>
+  <!-- MLX v3 RNNT -->
+  <text x="20" y="180" class="label">MLX v3 RNNT (this)</text>
+  <rect x="175" y="166" width="146" height="20" rx="4" fill="#4ac26b"/>
+  <text x="329" y="180" class="val">0.205s (~93x realtime)</text>
 
-  <text x="16" y="208" class="note">Lower is better. Full 18-min video: CTC 21.5s (~50x realtime), RNNT 25.0s (~42x realtime).</text>
+  <!-- PyTorch CPU v4 CTC -->
+  <text x="20" y="210" class="label">PyTorch CPU v4 CTC</text>
+  <rect x="175" y="196" width="298" height="20" rx="4" fill="#6e7781"/>
+  <text x="481" y="210" class="val">0.417s (~46x)</text>
+
+  <!-- PyTorch CPU v4 RNNT -->
+  <text x="20" y="240" class="label">PyTorch CPU v4 RNNT</text>
+  <rect x="175" y="226" width="350" height="20" rx="4" fill="#6e7781"/>
+  <text x="533" y="240" class="val">0.490s (~39x)</text>
+
+  <line x1="20" y1="258" x2="660" y2="258" stroke="#eaeef2" stroke-width="1"/>
+  <text x="20" y="275" class="note">Pure encode+decode (+3 ms mel) · FP16: 0.038s / 0.198s · 22-min audio: 16.3s / 25.7s · Stream: 14.3 / 17.3 ms/pkt</text>
 </svg>

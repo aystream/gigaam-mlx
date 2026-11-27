@@ -3,16 +3,16 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://python.org)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-M1%2FM2%2FM3%2FM4-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![HuggingFace CTC](https://img.shields.io/badge/%F0%9F%A4%97-CTC_Model-yellow)](https://huggingface.co/aystream/GigaAM-v3-e2e-ctc-mlx)
-[![HuggingFace RNNT](https://img.shields.io/badge/%F0%9F%A4%97-RNNT_Model-yellow)](https://huggingface.co/aystream/GigaAM-v3-e2e-rnnt-mlx)
+[![HuggingFace v4 CTC](https://img.shields.io/badge/%F0%9F%A4%97-v4_CTC_Model-yellow)](https://huggingface.co/aystream/GigaAM-v4-e2e-ctc-mlx)
+[![HuggingFace v4 RNNT](https://img.shields.io/badge/%F0%9F%A4%97-v4_RNNT_Model-yellow)](https://huggingface.co/aystream/GigaAM-v4-e2e-rnnt-mlx)
 [![arXiv](https://img.shields.io/badge/arXiv-2506.01192-b31b1b.svg)](https://arxiv.org/abs/2506.01192)
 
-> Fast Russian speech recognition on Apple Silicon — **up to 330x realtime**
+> Fast Russian & English speech recognition on Apple Silicon — **up to 440x realtime (FP32) / 507x (FP16)**
 
-MLX port of [GigaAM-v3](https://github.com/salute-developers/GigaAM) (220M params, Conformer + CTC/RNNT) by Salute Developers. Produces **punctuated, normalized text** directly. No PyTorch required.
+Pure MLX port of [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer, 235M–236M params) and [GigaAM-v3](https://github.com/salute-developers/GigaAM) (Conformer, 220M–222M params) by Salute Developers. Supports **full-context transcription** (auto-chunked for arbitrary duration) and **real-time streaming (160 / 320 / 640 ms)**, producing **punctuated, normalized Russian & English text** with **zero PyTorch dependency**.
 
 <p align="center">
-  <img src="assets/benchmark.svg" alt="Benchmark comparison" width="600">
+  <img src="assets/benchmark.svg" alt="Benchmark comparison" width="680">
 </p>
 
 ## Quick Start
@@ -24,59 +24,97 @@ pip install git+https://github.com/aystream/gigaam-mlx.git
 ```python
 from gigaam_mlx import load_model, transcribe
 
-model, tokenizer = load_model()  # auto-downloads from HuggingFace
+model, tokenizer = load_model()  # GigaAM-v4 e2e CTC (auto-downloads from HF)
 text = transcribe(model, tokenizer, "meeting.wav")
 print(text)
+```
+
+## Real-time Streaming (GigaAM-v4)
+
+Feed 16 kHz mono float32 PCM chunks of any size (`future_context_ms` can be `160`, `320`, or `640`):
+
+```python
+from gigaam_mlx import load_audio, load_model
+
+model, tokenizer = load_model("rnnt")  # or "ctc"
+stream = model.create_stream(tokenizer, future_context_ms=320)
+
+audio = load_audio("meeting.wav")
+for i in range(0, len(audio), 3200):  # 200ms packets
+    delta = stream.transcribe_partial(audio[i : i + 3200])
+    if delta:
+        print(delta, end="", flush=True)
+print(stream.flush())
 ```
 
 ## CLI
 
 ```bash
-# Transcribe any audio/video file (CTC — fast, default)
+# Transcribe any audio/video file (GigaAM-v4 CTC — fast, default)
 gigaam-mlx recording.mkv
 
-# Use RNNT for higher quality
+# Use GigaAM-v4 RNNT for highest accuracy
 gigaam-mlx recording.mkv --model-type rnnt
 
-# Output subtitles
+# Use FP16 compute for extra speed
+gigaam-mlx recording.mkv --dtype float16
+
+# Output subtitles to a specific directory
 gigaam-mlx call.wav --output-dir ./transcripts --format srt
+
+# Use legacy GigaAM-v3 models
+gigaam-mlx recording.mkv --model-type v3_ctc
 ```
 
 Outputs `.srt` (subtitles) and `.txt` (plain text). Model weights download automatically on first run.
 
 ## Performance
 
-MacBook Pro M2 Max, 20-second audio chunk (avg of 3 runs, warmed up):
+MacBook Pro M2 Max, 19-second dense Russian speech chunk (295 chars, avg of 3 warmed-up runs):
 
 | Backend | Model | Time | Realtime factor |
 |---|---|---|---|
-| **MLX (this)** | **v3_e2e_ctc** | **0.06s** | **~330x** |
-| **MLX (this)** | **v3_e2e_rnnt** | **0.26s** | **~77x** |
-| PyTorch MPS | v3_e2e_rnnt | 0.76s | ~26x |
-| PyTorch CPU | v3_e2e_rnnt | 1.13s | ~18x |
-| ONNX CPU | v3_e2e_ctc | 1.66s | ~12x |
+| **MLX (this)** | **v4_e2e_ctc (FP16)** | **0.038s** | **~507x** |
+| **MLX (this)** | **v4_e2e_ctc (FP32)** | **0.043s** | **~440x** |
+| **MLX (this)** | **v3_e2e_ctc (FP32)** | **0.054s** | **~349x** |
+| **MLX (this)** | **v4_e2e_rnnt (FP16)** | **0.198s** | **~96x** |
+| **MLX (this)** | **v4_e2e_rnnt (FP32)** | **0.203s** | **~94x** |
+| **MLX (this)** | **v3_e2e_rnnt (FP32)** | **0.205s** | **~93x** |
+| PyTorch CPU | v4_e2e_ctc (FP32) | 0.417s | ~46x |
+| PyTorch CPU | v4_e2e_rnnt (FP32) | 0.490s | ~39x |
 
-Full 18-minute video: CTC **21.5s** (~50x realtime), RNNT **25.0s** (~42x realtime).
+- MLX timings measure pure encode + decode (`librosa` mel extraction adds `~3.0 ms` on the 19s chunk); PyTorch timings include its `FeatureExtractor`.
+- **Full 22-minute audio (1319.4s end-to-end):** v4 CTC **16.3s** (~81x realtime), v4 RNNT **25.7s** (~51x realtime).
+- **Streaming latency (320 ms context, dense chunk, FP32):** v4 CTC **14.3 ms/packet** (~22x realtime), v4 RNNT **17.3 ms/packet** (~18x realtime).
+- **PyTorch parity:** Identical decoded text and streaming packet deltas vs `ai-sage/GigaAM-v4` PyTorch CPU reference across full-context and `160 / 320 / 640 ms` streaming modes on our test clips (`mean abs encoder diff <= 5e-6`).
 
 ## Model variants
 
-| Variant | Speed | Quality | Use case |
+> **Note (`v0.2.0`):** `"ctc"` and `"rnnt"` aliases now default to **GigaAM-v4** (breaking change from `v0.1.0`). Pass `"v3_ctc"` or `"v3_rnnt"` for GigaAM-v3.
+
+| Variant / Alias | Architecture | Weights | Use case |
 |---|---|---|---|
-| **CTC** (default) | ~330x realtime | Good | Batch processing, speed-critical |
-| **RNNT** | ~77x realtime | Better | When accuracy matters most |
+| `ctc`, `v4_ctc`, `v4_e2e_ctc` | Zapformer (235M) + char CTC | [GigaAM-v4-e2e-ctc-mlx](https://huggingface.co/aystream/GigaAM-v4-e2e-ctc-mlx) | Default — fastest, offline & streaming |
+| `rnnt`, `v4_rnnt`, `v4_e2e_rnnt` | Zapformer (236M) + SP RNNT | [GigaAM-v4-e2e-rnnt-mlx](https://huggingface.co/aystream/GigaAM-v4-e2e-rnnt-mlx) | Highest accuracy (RU + EN), offline & streaming |
+| `v3_ctc`, `v3_e2e_ctc` | Conformer (220M) + SP CTC | [GigaAM-v3-e2e-ctc-mlx](https://huggingface.co/aystream/GigaAM-v3-e2e-ctc-mlx) | Legacy GigaAM-v3 |
+| `v3_rnnt`, `v3_e2e_rnnt` | Conformer (222M) + SP RNNT | [GigaAM-v3-e2e-rnnt-mlx](https://huggingface.co/aystream/GigaAM-v3-e2e-rnnt-mlx) | Legacy GigaAM-v3 |
 
 ```python
-# Higher quality with RNNT
+# Highest accuracy with GigaAM-v4 RNNT
 model, tokenizer = load_model("rnnt")
+
+# Legacy GigaAM-v3
+model, tokenizer = load_model("v3_rnnt")
 ```
 
 ## Features
 
-- **up to 330x realtime** on Apple Silicon (M1/M2/M3/M4)
-- **Russian + English** — recognizes English words/terms in Russian speech
-- **Punctuation** built-in — end-to-end model, no post-processing
-- **No PyTorch** — pure MLX + librosa + numpy
-- **Any format** — video and audio via ffmpeg (mkv, mp4, wav, mp3, ...)
+- **up to 440x realtime (FP32) / 507x (FP16)** on Apple Silicon (M1/M2/M3/M4)
+- **Full-context + native streaming** (`160 ms`, `320 ms`, `640 ms` future context) from the same weights
+- **Russian + English** — strong bilingual & code-switching recognition (IT terms, mixed speech)
+- **Punctuation & normalization** built-in — end-to-end model, no post-processing
+- **Zero PyTorch** — pure MLX + librosa + numpy + sentencepiece
+- **Any media format** — video and audio via ffmpeg (mkv, mp4, wav, mp3, ...)
 - **Auto-download** — model weights from HuggingFace Hub
 
 ## Requirements
@@ -88,32 +126,39 @@ model, tokenizer = load_model("rnnt")
 ## How it works
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/salute-developers/GigaAM/main/assets/gigaam_scheme.svg" alt="GigaAM architecture" width="700">
+  <img src="https://raw.githubusercontent.com/salute-developers/GigaAM/e9bbf2e773eedd217c6f0d3b89b9728c41332b7d/assets/gigaam_scheme.svg" alt="GigaAM-v4 WER benchmarks across Russian and English datasets" width="700">
   <br>
-  <em>GigaAM model family (<a href="https://github.com/salute-developers/GigaAM">source</a>)</em>
+  <em>GigaAM-v4 accuracy across Russian and English benchmarks (<a href="https://github.com/salute-developers/GigaAM">source</a>)</em>
 </p>
 
 ```
 Audio/Video → ffmpeg (16kHz mono) → Mel spectrogram (librosa)
-    → Conformer encoder (16 layers, 768d, 16 heads, RoPE)
-    → CTC/RNNT head → greedy decode → punctuated text
+    → Zapformer encoder (causal ConvNeXt frontend, 3 stages: 4×768d / 11×1024d @2x / 4×768d, interleaved RoPE)
+    → e2e char CTC (146 classes) or SentencePiece RNNT (1025 classes) → punctuated text
 ```
-
-The model is a 220M parameter Conformer pretrained on 700,000 hours of Russian speech. The `v3_e2e_ctc` variant produces punctuated, normalized text directly — no language model or post-processing needed.
 
 ## Converting weights yourself
 
+GigaAM-v4 converts directly from HuggingFace safetensors (no PyTorch required):
+
 ```bash
-pip install gigaam-mlx[convert]
-python -m gigaam_mlx.convert --model v3_e2e_ctc --output-dir ./weights_ctc
-python -m gigaam_mlx.convert --model v3_e2e_rnnt --output-dir ./weights_rnnt
+python -m gigaam_mlx.convert --model v4_e2e_ctc --output-dir ./weights_v4_ctc
+python -m gigaam_mlx.convert --model v4_e2e_rnnt --output-dir ./weights_v4_rnnt
+```
+
+For GigaAM-v3 (requires optional PyTorch conversion dependencies):
+
+```bash
+pip install "gigaam-mlx[convert] @ git+https://github.com/aystream/gigaam-mlx.git"
+python -m gigaam_mlx.convert --model v3_e2e_ctc --output-dir ./weights_v3_ctc
+python -m gigaam_mlx.convert --model v3_e2e_rnnt --output-dir ./weights_v3_rnnt
 ```
 
 ## Acknowledgments
 
 - [GigaAM](https://github.com/salute-developers/GigaAM) by Salute Developers / SberDevices — original model ([paper](https://arxiv.org/abs/2506.01192), InterSpeech 2025)
+- [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) — GigaAM-v4 Zapformer release
 - [MLX](https://github.com/ml-explore/mlx) by Apple — ML framework for Apple Silicon
-- [ai-sage/GigaAM-v3](https://huggingface.co/ai-sage/GigaAM-v3) — HuggingFace transformers integration
 
 ## License
 
