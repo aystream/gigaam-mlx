@@ -7,7 +7,7 @@
 [![HuggingFace v4 RNNT](https://img.shields.io/badge/%F0%9F%A4%97-v4_RNNT_Model-yellow)](https://huggingface.co/aystream/GigaAM-v4-e2e-rnnt-mlx)
 [![arXiv](https://img.shields.io/badge/arXiv-2506.01192-b31b1b.svg)](https://arxiv.org/abs/2506.01192)
 
-> Fast Russian & English speech recognition on Apple Silicon — **up to 440x realtime (FP32) / 507x (FP16)**
+> Fast Russian & English speech recognition on Apple Silicon — **up to 418x realtime (FP32) / 463x (FP16)**
 
 Pure MLX port of [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer, 235M–236M params) and [GigaAM-v3](https://github.com/salute-developers/GigaAM) (Conformer, 220M–222M params) by Salute Developers. Supports **full-context transcription** (auto-chunked for arbitrary duration) and **real-time streaming (160 / 320 / 640 ms)**, producing **punctuated, normalized Russian & English text** with **zero PyTorch dependency**.
 
@@ -62,6 +62,9 @@ gigaam-mlx recording.mkv --dtype float16
 # Output subtitles to a specific directory
 gigaam-mlx call.wav --output-dir ./transcripts --format srt
 
+# Batch-transcribe multiple files (model loaded once, skip already transcribed)
+gigaam-mlx *.mkv --skip-existing
+
 # Use legacy GigaAM-v3 models
 gigaam-mlx recording.mkv --model-type v3_ctc
 ```
@@ -74,17 +77,17 @@ MacBook Pro M2 Max, 19-second dense Russian speech chunk (295 chars, avg of 3 wa
 
 | Backend | Model | Time | Realtime factor |
 |---|---|---|---|
-| **MLX (this)** | **v4_e2e_ctc (FP16)** | **0.038s** | **~507x** |
-| **MLX (this)** | **v4_e2e_ctc (FP32)** | **0.043s** | **~440x** |
-| **MLX (this)** | **v3_e2e_ctc (FP32)** | **0.054s** | **~349x** |
-| **MLX (this)** | **v4_e2e_rnnt (FP16)** | **0.198s** | **~96x** |
-| **MLX (this)** | **v4_e2e_rnnt (FP32)** | **0.203s** | **~94x** |
-| **MLX (this)** | **v3_e2e_rnnt (FP32)** | **0.205s** | **~93x** |
+| **MLX (this)** | **v4_e2e_ctc (FP16)** | **0.041s** | **~463x** |
+| **MLX (this)** | **v4_e2e_ctc (FP32)** | **0.046s** | **~418x** |
+| **MLX (this)** | **v3_e2e_ctc (FP32)** | **0.054s** | **~355x** |
+| **MLX (this)** | **v4_e2e_rnnt (FP16)** | **0.103s** | **~184x** |
+| **MLX (this)** | **v4_e2e_rnnt (FP32)** | **0.107s** | **~177x** |
+| **MLX (this)** | **v3_e2e_rnnt (FP32)** | **0.116s** | **~164x** |
 | PyTorch CPU | v4_e2e_ctc (FP32) | 0.417s | ~46x |
 | PyTorch CPU | v4_e2e_rnnt (FP32) | 0.490s | ~39x |
 
-- MLX timings measure pure encode + decode (`librosa` mel extraction adds `~3.0 ms` on the 19s chunk); PyTorch timings include its `FeatureExtractor`.
-- **Full 22-minute audio (1319.4s end-to-end):** v4 CTC **16.3s** (~81x realtime), v4 RNNT **25.7s** (~51x realtime).
+- MLX timings measure pure encode + decode (pure-NumPy mel extraction adds `~1.9 ms` on the 19s chunk); PyTorch timings include its `FeatureExtractor`.
+- **Full 22-minute audio (1319.4s end-to-end, including model load, ffmpeg, chunking, mel):** v4 CTC **6.0s** (~219x realtime), v4 RNNT **10.3s** (~128x realtime).
 - **Streaming latency (320 ms context, dense chunk, FP32):** v4 CTC **14.3 ms/packet** (~22x realtime), v4 RNNT **17.3 ms/packet** (~18x realtime).
 - **PyTorch parity:** Identical decoded text and streaming packet deltas vs `ai-sage/GigaAM-v4` PyTorch CPU reference across full-context and `160 / 320 / 640 ms` streaming modes on our test clips (`mean abs encoder diff <= 5e-6`).
 
@@ -109,11 +112,11 @@ model, tokenizer = load_model("v3_rnnt")
 
 ## Features
 
-- **up to 440x realtime (FP32) / 507x (FP16)** on Apple Silicon (M1/M2/M3/M4)
+- **up to 418x realtime (FP32) / 463x (FP16)** on Apple Silicon (M1/M2/M3/M4)
 - **Full-context + native streaming** (`160 ms`, `320 ms`, `640 ms` future context) from the same weights
 - **Russian + English** — strong bilingual & code-switching recognition (IT terms, mixed speech)
 - **Punctuation & normalization** built-in — end-to-end model, no post-processing
-- **Zero PyTorch** — pure MLX + librosa + numpy + sentencepiece
+- **Zero PyTorch** — pure MLX + NumPy + sentencepiece (fast ~1.9 ms mel extraction)
 - **Any media format** — video and audio via ffmpeg (mkv, mp4, wav, mp3, ...)
 - **Auto-download** — model weights from HuggingFace Hub
 
@@ -132,9 +135,11 @@ model, tokenizer = load_model("v3_rnnt")
 </p>
 
 ```
-Audio/Video → ffmpeg (16kHz mono) → Mel spectrogram (librosa)
-    → Zapformer encoder (causal ConvNeXt frontend, 3 stages: 4×768d / 11×1024d @2x / 4×768d, interleaved RoPE)
-    → e2e char CTC (146 classes) or SentencePiece RNNT (1025 classes) → punctuated text
+Audio/Video → ffmpeg (16kHz mono) → Mel spectrogram (pure NumPy)
+    → Zapformer encoder (ConvNeXt frontend, 3 stages:
+      4×768d / 11×1024d @2x / 4×768d, interleaved RoPE)
+    → e2e char CTC (146 classes) or SentencePiece RNNT (1025 classes)
+    → punctuated text
 ```
 
 ## Converting weights yourself

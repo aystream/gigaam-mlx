@@ -88,7 +88,7 @@ def transcribe_file(
     segments = []
     for i, chunk in enumerate(chunks):
         chunk_audio = audio[chunk["start_sample"]:chunk["end_sample"]]
-        if len(chunk_audio) < WIN_LENGTH:
+        if len(chunk_audio) < WIN_LENGTH or float(np.max(np.abs(chunk_audio))) < 1e-4:
             continue
         mel = compute_mel(chunk_audio)
         mel_mx = mx.array(mel[np.newaxis])
@@ -118,11 +118,20 @@ def transcribe_file(
     return segments
 
 
+def _expected_outputs(output_dir: str, base_name: str, fmt: str) -> list[str]:
+    paths = []
+    if fmt in ("srt", "both"):
+        paths.append(os.path.join(output_dir, f"{base_name}.srt"))
+    if fmt in ("txt", "both"):
+        paths.append(os.path.join(output_dir, f"{base_name}.txt"))
+    return paths
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Transcribe audio/video with GigaAM MLX"
     )
-    parser.add_argument("input", help="Path to audio or video file")
+    parser.add_argument("input", nargs="+", help="Path(s) to audio or video file(s)")
     parser.add_argument(
         "--model-type",
         default="ctc",
@@ -138,39 +147,70 @@ def main():
         default=None,
         help="Runtime compute dtype (default: float32)",
     )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip files whose output transcript already exists",
+    )
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()
 
-    input_path = os.path.abspath(args.input)
-    if not os.path.exists(input_path):
-        print(f"Error: {input_path} not found")
+    jobs = []
+    for raw_path in args.input:
+        input_path = os.path.abspath(raw_path)
+        if not os.path.exists(input_path):
+            print(f"Error: {input_path} not found")
+            continue
+        output_dir = args.output_dir or os.path.dirname(input_path)
+        base_name = os.path.splitext(os.path.basename(input_path))[0]
+        if args.skip_existing:
+            expected = _expected_outputs(output_dir, base_name, args.format)
+            if expected and all(os.path.exists(p) for p in expected):
+                if not args.quiet:
+                    print(f"Skipping (exists): {os.path.basename(input_path)}")
+                continue
+        jobs.append((input_path, output_dir, base_name))
+
+    if not jobs:
+        if not args.quiet:
+            print("Nothing to transcribe.")
         return
 
-    output_dir = args.output_dir or os.path.dirname(input_path)
-    base_name = os.path.splitext(os.path.basename(input_path))[0]
-
-    segments = transcribe_file(
-        input_path,
-        model_type=args.model_type,
-        repo_id=args.model,
-        dtype=args.dtype,
-        verbose=not args.quiet,
+    from . import load_model
+    model, tokenizer = load_model(
+        model_type=args.model_type, repo_id=args.model, dtype=args.dtype
     )
 
-    if not segments:
-        print("No speech detected.")
-        return
+    total_jobs = len(jobs)
+    for idx, (input_path, output_dir, base_name) in enumerate(jobs, 1):
+        if total_jobs > 1 and not args.quiet:
+            print(f"=== [{idx}/{total_jobs}] {os.path.basename(input_path)} ===", flush=True)
 
-    if args.format in ("srt", "both"):
-        srt_path = os.path.join(output_dir, f"{base_name}.srt")
-        write_srt(segments, srt_path)
-        print(f"Saved: {srt_path}")
+        segments = transcribe_file(
+            input_path,
+            model=model,
+            tokenizer=tokenizer,
+            model_type=args.model_type,
+            repo_id=args.model,
+            dtype=args.dtype,
+            verbose=not args.quiet,
+        )
 
-    if args.format in ("txt", "both"):
-        txt_path = os.path.join(output_dir, f"{base_name}.txt")
-        with open(txt_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(s["text"].strip() for s in segments))
-        print(f"Saved: {txt_path}")
+        if not segments:
+            print(f"No speech detected: {os.path.basename(input_path)}")
+            continue
+
+        os.makedirs(output_dir, exist_ok=True)
+        if args.format in ("srt", "both"):
+            srt_path = os.path.join(output_dir, f"{base_name}.srt")
+            write_srt(segments, srt_path)
+            print(f"Saved: {srt_path}")
+
+        if args.format in ("txt", "both"):
+            txt_path = os.path.join(output_dir, f"{base_name}.txt")
+            with open(txt_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(s["text"].strip() for s in segments))
+            print(f"Saved: {txt_path}")
 
 
 if __name__ == "__main__":

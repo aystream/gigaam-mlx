@@ -17,23 +17,23 @@
 
   <!-- MLX v4 CTC -->
   <text x="20" y="90" class="label-bold">MLX v4 CTC (this)</text>
-  <rect x="175" y="76" width="31" height="20" rx="4" fill="#1a7f37"/>
-  <text x="214" y="90" class="val-accent">0.043s (~440x realtime)</text>
+  <rect x="175" y="76" width="33" height="20" rx="4" fill="#1a7f37"/>
+  <text x="216" y="90" class="val-accent">0.046s (~418x realtime)</text>
 
   <!-- MLX v3 CTC -->
   <text x="20" y="120" class="label">MLX v3 CTC (this)</text>
-  <rect x="175" y="106" width="39" height="20" rx="4" fill="#4ac26b"/>
-  <text x="222" y="120" class="val">0.054s (~349x realtime)</text>
+  <rect x="175" y="106" width="38" height="20" rx="4" fill="#4ac26b"/>
+  <text x="221" y="120" class="val">0.054s (~355x realtime)</text>
 
   <!-- MLX v4 RNNT -->
   <text x="20" y="150" class="label-bold">MLX v4 RNNT (this)</text>
-  <rect x="175" y="136" width="145" height="20" rx="4" fill="#1a7f37"/>
-  <text x="328" y="150" class="val-accent">0.203s (~94x realtime)</text>
+  <rect x="175" y="136" width="77" height="20" rx="4" fill="#1a7f37"/>
+  <text x="260" y="150" class="val-accent">0.107s (~177x realtime)</text>
 
   <!-- MLX v3 RNNT -->
   <text x="20" y="180" class="label">MLX v3 RNNT (this)</text>
-  <rect x="175" y="166" width="146" height="20" rx="4" fill="#4ac26b"/>
-  <text x="329" y="180" class="val">0.205s (~93x realtime)</text>
+  <rect x="175" y="166" width="83" height="20" rx="4" fill="#4ac26b"/>
+  <text x="266" y="180" class="val">0.116s (~164x realtime)</text>
 
   <!-- PyTorch CPU v4 CTC -->
   <text x="20" y="210" class="label">PyTorch CPU v4 CTC</text>
@@ -46,5 +46,5 @@
   <text x="533" y="240" class="val">0.490s (~39x)</text>
 
   <line x1="20" y1="258" x2="660" y2="258" stroke="#eaeef2" stroke-width="1"/>
-  <text x="20" y="275" class="note">Pure encode+decode (+3 ms mel) · FP16: 0.038s / 0.198s · 22-min audio: 16.3s / 25.7s · Stream: 14.3 / 17.3 ms/pkt</text>
+  <text x="20" y="275" class="note">Pure encode+decode (+1.9 ms mel) · FP16: 0.041s / 0.103s · 22-min audio: 6.0s (219x) / 10.3s (128x)</text>
 </svg>

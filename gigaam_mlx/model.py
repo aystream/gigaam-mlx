@@ -281,6 +281,7 @@ def rnnt_greedy_decode_step(
     state: Optional[Tuple[mx.array, mx.array]] = None,
     pred_p: Optional[mx.array] = None,
     new_state: Optional[Tuple[mx.array, mx.array]] = None,
+    window: int = 32,
 ) -> Tuple[
     List[int],
     Optional[int],
@@ -288,10 +289,10 @@ def rnnt_greedy_decode_step(
     Optional[mx.array],
     Optional[Tuple[mx.array, mx.array]],
 ]:
-    """RNNT greedy decoding (batch=1) with cached encoder & predictor projections."""
+    """RNNT greedy decoding (batch=1) with cached projections and frame-window lookahead."""
     if encoded.shape[0] != 1:
         raise ValueError(f"Greedy decoding expects batch size 1, got {encoded.shape[0]}")
-    if seq_len <= 0:
+    if seq_len <= 0 or max_symbols <= 0:
         return [], last_label, state, pred_p, new_state
 
     blank_id = decoder.blank_id
@@ -300,25 +301,39 @@ def rnnt_greedy_decode_step(
     mx.eval(enc_proj)
 
     tokens: List[int] = []
-    for t in range(seq_len):
-        enc_t = enc_proj[t]
-        symbols = 0
-        while symbols < max_symbols:
-            if pred_p is None:
-                x_tok = mx.array([[last_label]]) if last_label is not None else None
-                g, new_state = decoder.predict(x_tok, state)
-                pred_p = joint.pred_proj(g)[0, 0]
-                mx.eval(pred_p, new_state[0], new_state[1])
+    t = 0
+    symbols = 0
+    while t < seq_len:
+        if pred_p is None:
+            x_tok = mx.array([[last_label]]) if last_label is not None else None
+            g, new_state = decoder.predict(x_tok, state)
+            pred_p = joint.pred_proj(g)[0, 0]
+            mx.eval(pred_p, new_state[0], new_state[1])
 
-            logits = joint.out(nn.relu(enc_t + pred_p))
-            k = int(mx.argmax(logits).item())
-            if k == blank_id:
+        end = min(t + window, seq_len)
+        logits = joint.out(nn.relu(enc_proj[t:end] + pred_p))
+        ks = mx.argmax(logits, axis=-1).tolist()
+
+        found = -1
+        for delta, k in enumerate(ks):
+            if k != blank_id:
+                found = delta
                 break
+
+        if found == -1:
+            t = end
+            symbols = 0
+        else:
+            t += found
+            symbols = 1 if found > 0 else symbols + 1
+            k = ks[found]
             tokens.append(k)
             last_label = k
             state = new_state
             pred_p = None
-            symbols += 1
+            if symbols >= max_symbols:
+                t += 1
+                symbols = 0
 
     return tokens, last_label, state, pred_p, new_state
 

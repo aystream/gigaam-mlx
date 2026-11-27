@@ -10,7 +10,7 @@ from .model import GigaAMMLX
 from .transcribe import transcribe_file
 from .zapformer import CharTokenizer, GigaAMStream, GigaAMv4MLX, V4_E2E_CTC_VOCAB
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "GigaAMMLX",

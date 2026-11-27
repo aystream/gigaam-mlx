@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gigaam-mlx"
-version = "0.2.0"
+version = "0.2.1"
 description = "Fast Russian & English speech recognition on Apple Silicon — MLX port of GigaAM-v4 (Zapformer, full-context + streaming) & v3"
 readme = "README.md"
 license = "MIT"
