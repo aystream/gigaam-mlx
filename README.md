@@ -5,12 +5,13 @@
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-M1%2FM2%2FM3%2FM4-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![HuggingFace v4 CTC](https://img.shields.io/badge/%F0%9F%A4%97-v4_CTC_Model-yellow)](https://huggingface.co/aystream/GigaAM-v4-e2e-ctc-mlx)
 [![HuggingFace v4 RNNT](https://img.shields.io/badge/%F0%9F%A4%97-v4_RNNT_Model-yellow)](https://huggingface.co/aystream/GigaAM-v4-e2e-rnnt-mlx)
+[![HuggingFace Multilingual v2](https://img.shields.io/badge/%F0%9F%A4%97-Multilingual_v2_Model-yellow)](https://huggingface.co/aystream/GigaAM-Multilingual-v2-mlx)
 [![HuggingFace VAD](https://img.shields.io/badge/%F0%9F%A4%97-GigaAM--VAD-yellow)](https://huggingface.co/aystream/GigaAM-VAD-mlx)
 [![arXiv](https://img.shields.io/badge/arXiv-2506.01192-b31b1b.svg)](https://arxiv.org/abs/2506.01192)
 
-> Fast Russian & English speech recognition on Apple Silicon — **up to 418x realtime (FP32) / 463x (FP16)**
+> Fast speech recognition across **21 languages** on Apple Silicon — **up to 463x realtime**
 
-Pure MLX port of [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer, 235M–236M params), [GigaAM-v3](https://github.com/salute-developers/GigaAM) (Conformer, 220M–222M params), and **GigaAM Conformer VAD** (1.33M params) by Salute Developers. Supports **batched variable-length transcription**, **word-level timestamps** (offline & streaming), **VAD speech segmentation**, and **real-time streaming (160 / 320 / 640 ms)**, producing **punctuated, normalized Russian & English text** with **zero PyTorch runtime dependency**.
+Pure MLX port of [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer, 235M–236M params), [GigaAM-Multilingual-v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) (Zapformer, 771M active MLX params / 21 languages with FiLM & late-fusion language conditioning), [GigaAM-v3](https://github.com/salute-developers/GigaAM) (Conformer, 220M–222M params), and **GigaAM Conformer VAD** (1.33M params). Supports **batched variable-length transcription**, **word-level timestamps** (offline & streaming), **VAD speech segmentation**, **language conditioning**, and **real-time streaming (160 / 320 / 640 ms)**, producing **punctuated, normalized text** with **zero PyTorch runtime dependency**.
 
 <p align="center">
   <img src="assets/benchmark.svg" alt="Benchmark comparison" width="680">
@@ -41,7 +42,7 @@ segments = transcribe_file(
 )
 ```
 
-## Real-time Streaming (GigaAM-v4)
+## Real-time Streaming (GigaAM-v4 & Multilingual v2)
 
 Feed 16 kHz mono float32 PCM chunks of any size (`future_context_ms` can be `160`, `320`, or `640`). Note: enabling `word_timestamps=True` holds back any trailing incomplete word until the next word boundary or `flush()`.
 
@@ -61,14 +62,36 @@ print(stream.flush())
 print(stream.words[:5])  # [{"text": "...", "start": ..., "end": ...}, ...]
 ```
 
+## Multilingual v2 (21 Languages)
+
+[GigaAM-Multilingual-v2](https://huggingface.co/aystream/GigaAM-Multilingual-v2-mlx) (`model_type="multilingual"`, `771M` MLX params) scales the Zapformer RNN-T architecture across 25 encoder layers with FiLM (`layers 3, 7, 11, 15, 19, 23`), FP32 residual late fusion, and `max_symbols_per_step=3`.
+
+- **Supported tags:** `"auto"` (default) and 21 languages: `ru`, `en`, `kk` (alias `kz`), `ky`, `uz`, `be`, `fr`, `es`, `ba`, `ka`, `hy`, `ro`, `tk`, `az`, `tg`, `de`, `it`, `nl`, `pl`, `pt`, `tt`.
+- **Mixtures & per-batch tags:** pass `"ru-en"`, `'["ru", "en"]'`, or `{"ru": 0.7, "en": 0.3}`, or a per-item list such as `["ru", "en"]` to `model.encode(mels, lengths=lens, language=...)`.
+
+```python
+from gigaam_mlx import load_model, transcribe
+
+model, tokenizer = load_model("multilingual", language="ru")  # or "auto"
+text = transcribe(model, tokenizer, "meeting.wav", vad=True)
+
+# Switch conditioning dynamically in streaming mode (resets stream state)
+stream = model.create_stream(tokenizer, future_context_ms=320, language="ru")
+stream.set_language("en")
+```
+
 ## CLI
 
 ```bash
 # Transcribe any audio/video file (GigaAM-v4 CTC — fast, default, batch_size=4)
 gigaam-mlx recording.mkv
 
-# Use GigaAM-v4 RNNT for highest accuracy
+# Use GigaAM-v4 RNNT for highest Russian/English accuracy
 gigaam-mlx recording.mkv --model-type rnnt
+
+# Use Multilingual-v2 across 21 languages (auto, explicit --language, or JSON mixture)
+gigaam-mlx recording.mkv --model-type multilingual --language ru --vad
+gigaam-mlx recording.mkv --model-type multilingual --language '{"ru":0.7,"en":0.3}' --vad
 
 # Use pure-MLX Conformer VAD segmentation & word-level timestamps (.srt/.txt/.json)
 gigaam-mlx recording.mkv --vad --word-timestamps --format all
@@ -110,8 +133,27 @@ MacBook Pro M2 Max, 19-second dense Russian speech chunk (295 chars, avg of 3 wa
 - **Full 22-minute audio (1319.4s, bucketed `batch_size=4`, FP32):**
   - **Fresh CLI end-to-end** (startup, model load, ffmpeg, chunking, ASR, file write): v4 CTC **3.98s** (~332x realtime), v4 RNNT **4.76s** (~277x realtime); with `--vad` Conformer segmentation: v4 CTC **4.37s** (~302x), v4 RNNT **4.83s** (~273x).
   - **Warmed `transcribe_file` API**: v4 CTC **3.09s** (~428x, 3.75s at `batch_size=1`), v4 RNNT **4.52s** (~292x, 7.19s at `batch_size=1`).
-- **Streaming latency (320 ms context, dense chunk, FP32):** v4 CTC **14.3 ms/packet** (~22x realtime), v4 RNNT **17.3 ms/packet** (~18x realtime).
+- **Streaming latency (320 ms context, 320 ms packets, dense chunk, FP32):** v4 CTC **14.3 ms/packet** (~22x realtime), v4 RNNT **17.3 ms/packet** (~18x realtime).
 - **PyTorch parity:** Identical decoded text and streaming packet deltas vs `ai-sage/GigaAM-v4` PyTorch CPU reference across full-context and `160 / 320 / 640 ms` streaming modes on our test clips (`mean abs encoder diff <= 5e-6`), and identical `speech_timestamps` vs PyTorch `vad` (`max prob diff < 1e-4`).
+
+### GigaAM-Multilingual-v2 (`771M` active MLX / `774M` upstream checkpoint)
+
+MacBook Pro M2 Max on a 19.0s speech clip from `audio_second_half.wav`:
+
+| Backend | Configuration | Time / Latency | Realtime factor |
+|---|---|---|---|
+| **MLX (this)** | **multilingual_v2_rnnt (FP16)** | **0.131s** | **~146x** |
+| **MLX (this)** | **multilingual_v2_rnnt (FP32)** | **0.147s** | **~129x** |
+| **MLX Streaming** | **320 ms context, 320 ms packets (FP16)** | **30.9 ms/packet** | **~10.3x** |
+| **MLX Streaming** | **320 ms context, 320 ms packets (FP32)** | **34.3 ms/packet** | **~9.2x** |
+| PyTorch CPU | Multilingual-v2 (FP32) | 2.007s | ~9.5x |
+
+- At `200 ms` packet stride (`320 ms` context), streaming latency is **19.2 ms/packet** (~10.4x realtime) in FP16 and **21.9 ms/packet** (~9.1x realtime) in FP32.
+- `--dtype float16` converts encoder and RNNT head weights to FP16 while preserving `language_embedding` and `language_fusion` weights in FP32.
+- **Full 22-minute audio (`1319.4s`, bucketed `batch_size=4`):**
+  - **Warmed `transcribe_file`:** **8.43s** (~157x realtime, `2.34 GB` peak) in FP16 with VAD (`8.65s` / ~153x without VAD); **9.93s** (~133x, `4.65 GB` peak) in FP32 with VAD (`9.67s` / ~137x without VAD).
+  - **Fresh CLI end-to-end (`--vad`):** **9.56s** (~138x realtime) in FP16, **12.84s** (~103x realtime) in FP32.
+- **PyTorch parity:** `mean abs encoder diff <= 6.8e-6` (`max <= 2.8e-4`) and identical text, word timestamps, and `160 / 320 / 640 ms` streaming packet deltas across `auto`, `ru`, `en`, and `ru-en` vs `ai-sage/GigaAM-Multilingual-v2` PyTorch CPU FP32.
 
 ## Model variants
 
@@ -121,6 +163,7 @@ MacBook Pro M2 Max, 19-second dense Russian speech chunk (295 chars, avg of 3 wa
 |---|---|---|---|
 | `ctc`, `v4_ctc`, `v4_e2e_ctc` | Zapformer (235M) + char CTC | [GigaAM-v4-e2e-ctc-mlx](https://huggingface.co/aystream/GigaAM-v4-e2e-ctc-mlx) | Default — fastest, offline & streaming |
 | `rnnt`, `v4_rnnt`, `v4_e2e_rnnt` | Zapformer (236M) + SP RNNT | [GigaAM-v4-e2e-rnnt-mlx](https://huggingface.co/aystream/GigaAM-v4-e2e-rnnt-mlx) | Highest accuracy (RU + EN), offline & streaming |
+| `multilingual`, `multilingual_rnnt`, `multilingual_v2`, `multilingual_v2_rnnt`, `v2_multilingual_rnnt` | Zapformer (771M) + SP RNNT + FiLM/LateFusion | [GigaAM-Multilingual-v2-mlx](https://huggingface.co/aystream/GigaAM-Multilingual-v2-mlx) | 21 languages, language conditioning, streaming |
 | `v3_ctc`, `v3_e2e_ctc` | Conformer (220M) + SP CTC | [GigaAM-v3-e2e-ctc-mlx](https://huggingface.co/aystream/GigaAM-v3-e2e-ctc-mlx) | Legacy GigaAM-v3 |
 | `v3_rnnt`, `v3_e2e_rnnt` | Conformer (222M) + SP RNNT | [GigaAM-v3-e2e-rnnt-mlx](https://huggingface.co/aystream/GigaAM-v3-e2e-rnnt-mlx) | Legacy GigaAM-v3 |
 | `load_vad_model()` / `--vad` | Conformer VAD (1.33M) | [GigaAM-VAD-mlx](https://huggingface.co/aystream/GigaAM-VAD-mlx) | Voice activity detection & speech segmentation |
@@ -140,7 +183,7 @@ model, tokenizer = load_model("v3_rnnt")
 - **Pure-MLX Conformer VAD** (`--vad`, 1.33M params, `~0.26s` for 22 min audio) for pause-aware segmentation
 - **Word-level timestamps** (`--word-timestamps`, `--format json|all`) for both offline and streaming modes
 - **Full-context + native streaming** (`160 ms`, `320 ms`, `640 ms` future context) from the same weights
-- **Russian + English** — strong bilingual & code-switching recognition (IT terms, mixed speech)
+- **21 languages** via `Multilingual-v2` (FiLM + FP32 late fusion, `--language`) alongside bilingual RU/EN `GigaAM-v4`
 - **Punctuation & normalization** built-in — end-to-end model, no post-processing
 - **Zero PyTorch runtime dependency** — pure MLX + NumPy + sentencepiece (fast ~1.9 ms mel extraction)
 - **Any media format** — video and audio via ffmpeg (mkv, mp4, wav, mp3, ...)
@@ -162,19 +205,21 @@ model, tokenizer = load_model("v3_rnnt")
 
 ```
 Audio/Video → ffmpeg (16kHz mono) → Mel spectrogram (pure NumPy)
-    → Zapformer encoder (ConvNeXt frontend, 3 stages:
-      4×768d / 11×1024d @2x / 4×768d, interleaved RoPE)
-    → e2e char CTC (146 classes) or SentencePiece RNNT (1025 classes)
+    → Zapformer encoder (ConvNeXt frontend, interleaved RoPE):
+      • v4: 4×768d / 11×1024d @2x / 4×768d → CTC (146) or RNNT (1025)
+      • Multilingual-v2: 7×1024d / 12×1280d @2x / 6×1024d
+        + LanguageFiLM (layers 3,7,11,15,19,23) + FP32 late fusion → RNNT (4027)
     → punctuated text
 ```
 
 ## Converting weights yourself
 
-GigaAM-v4 converts directly from HuggingFace safetensors (no PyTorch required):
+GigaAM-v4 and Multilingual-v2 convert directly from HuggingFace safetensors (no PyTorch required):
 
 ```bash
 python -m gigaam_mlx.convert --model v4_e2e_ctc --output-dir ./weights_v4_ctc
 python -m gigaam_mlx.convert --model v4_e2e_rnnt --output-dir ./weights_v4_rnnt
+python -m gigaam_mlx.convert --model multilingual_v2_rnnt --output-dir ./weights_multilingual_v2
 ```
 
 For GigaAM-v3 and Conformer VAD (requires optional PyTorch conversion dependencies):
@@ -189,7 +234,7 @@ python -m gigaam_mlx.convert --model vad --output-dir ~/.cache/gigaam-mlx --file
 ## Acknowledgments
 
 - [GigaAM](https://github.com/salute-developers/GigaAM) by Salute Developers / SberDevices — original model ([paper](https://arxiv.org/abs/2506.01192), InterSpeech 2025)
-- [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) — GigaAM-v4 Zapformer release
+- [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) & [ai-sage/GigaAM-Multilingual-v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) — Zapformer releases
 - [MLX](https://github.com/ml-explore/mlx) by Apple — ML framework for Apple Silicon
 
 ## License

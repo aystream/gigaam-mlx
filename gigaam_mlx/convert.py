@@ -16,12 +16,30 @@ from mlx.utils import tree_flatten
 import numpy as np
 
 
-# ── v4 Converter (Direct from ai-sage/GigaAM-v4 safetensors) ────
+# ── v4 & Multilingual-v2 Converter (Direct from HF safetensors) ────
 
 def _map_v4_tensor(key: str, tensor: mx.array, head: str):
-    """Map one ai-sage/GigaAM-v4 key & tensor to GigaAMv4MLX parameter layout."""
+    """Map one ai-sage/GigaAM-v4 or Multilingual-v2 tensor to MLX parameter layout."""
     if ".rope_bank." in key or key.startswith("model.preprocessor."):
         return None
+
+    # Language conditioning (Multilingual-v2)
+    if key == "model.language_embedding.weight":
+        return "language_embedding.weight", tensor
+    if key.startswith("model.encoder.language_film.projections."):
+        rest = key.removeprefix("model.encoder.language_film.projections.")
+        layer_idx, suffix = rest.split(".", 1)
+        return f"encoder.language_film.projections.layer_{layer_idx}.{suffix}", tensor
+    if key.startswith("model.encoder.language_film."):
+        return key.removeprefix("model."), tensor
+    if key == "model.language_fusion.kernel.0.weight":
+        return "language_fusion.fc1.weight", tensor
+    if key == "model.language_fusion.kernel.0.bias":
+        return "language_fusion.fc1.bias", tensor
+    if key == "model.language_fusion.kernel.3.weight":
+        return "language_fusion.fc2.weight", tensor
+    if key == "model.language_fusion.kernel.3.bias":
+        return "language_fusion.fc2.bias", tensor
 
     # Frontend (NHWC Conv2d in MLX vs NCHW in PyTorch)
     if key.startswith("model.encoder.encoder_embed."):
@@ -69,32 +87,38 @@ def _map_v4_tensor(key: str, tensor: mx.array, head: str):
             return sub.replace("joint.pred.", "joint.pred_proj."), tensor
         if sub.startswith("joint.joint_net.1."):
             return sub.replace("joint.joint_net.1.", "joint.out."), tensor
-        raise KeyError(f"Unrecognized v4 head tensor: {key}")
+        raise KeyError(f"Unrecognized Zapformer head tensor: {key}")
 
     return None
 
 
-def convert_v4_model(
-    model_name: str = "v4_e2e_ctc",
+def _convert_zapformer_hf_repo(
+    *,
+    source_repo: str,
+    revision: str,
+    model_name: str,
+    version: str,
+    head: str,
+    head_type: str,
+    ref_model,
+    num_classes: int,
     output_dir: str = ".",
-    head: str = "e2e",
-) -> None:
-    """Download ai-sage/GigaAM-v4 safetensors and convert to MLX format."""
+    filename: str = "weights.safetensors",
+    tokenizer_filename: Optional[str] = None,
+) -> str:
+    """Download Zapformer HF safetensors and convert directly to MLX without PyTorch."""
     from huggingface_hub import HfApi, hf_hub_download
 
-    from .zapformer import (
-        GigaAMv4MLX,
-        STREAMING_CONTEXTS_MS,
-        STREAMING_LEFT_CONTEXT,
-        V4_CTC_CLASSES,
-        V4_RNNT_CLASSES,
-    )
+    from .zapformer import STREAMING_CONTEXTS_MS, STREAMING_LEFT_CONTEXT
 
-    head_type = "ctc" if "ctc" in model_name else "rnnt"
-    revision = "ctc" if head_type == "ctc" else "rnnt"
-    source_repo = "ai-sage/GigaAM-v4"
+    if tokenizer_filename is None:
+        if filename == "weights.safetensors":
+            tokenizer_filename = "tokenizer.model"
+        else:
+            stem = filename.removeprefix("weights_").removesuffix(".safetensors")
+            tokenizer_filename = f"tokenizer_{stem}.model"
+
     source_sha = HfApi().model_info(source_repo, revision=revision).sha
-
     print(f"Downloading {source_repo} (revision={revision}, sha={source_sha[:12]})...")
     sf_path = hf_hub_download(source_repo, "model.safetensors", revision=source_sha)
     cfg_path = hf_hub_download(source_repo, "config.json", revision=source_sha)
@@ -128,8 +152,6 @@ def convert_v4_model(
             + lstm_biases["decoder.lstm.bias_hh_l0"].astype(mx.float32)
         ).astype(lstm_biases["decoder.lstm.bias_ih_l0"].dtype)
 
-    # Validate 1:1 parameter and shape alignment with GigaAMv4MLX
-    ref_model = GigaAMv4MLX(model_type=head_type)
     expected = dict(tree_flatten(ref_model.parameters()))
     missing = set(expected.keys()) - set(weights.keys())
     extra = set(weights.keys()) - set(expected.keys())
@@ -144,63 +166,125 @@ def convert_v4_model(
             )
 
     os.makedirs(output_dir, exist_ok=True)
-    out_path = os.path.join(output_dir, "weights.safetensors")
+    out_path = os.path.join(output_dir, filename)
     print(f"Saving to {out_path}...")
     mx.save_safetensors(out_path, weights)
 
-    total = sum(v.size for v in weights.values())
-    enc_cfg = pt_cfg["encoder"]
-    config_out = {
-        "model_type": "gigaam_mlx",
-        "version": "v4",
-        "model_variant": model_name,
-        "architecture": "zapformer",
-        "framework": "mlx",
-        "source_repo": source_repo,
-        "source_branch": revision,
-        "source_revision": source_sha,
-        "encoder": {
-            "in_channels": enc_cfg["in_channels"],
-            "frontend_channels": enc_cfg["frontend_channels"],
-            "downsampling_factor": enc_cfg["downsampling_factor"],
-            "encoder_dim": enc_cfg["encoder_dim"],
-            "num_encoder_layers": enc_cfg["num_encoder_layers"],
-            "num_heads": enc_cfg["num_heads"],
-            "query_head_dim": enc_cfg["query_head_dim"],
-            "value_head_dim": enc_cfg["value_head_dim"],
-            "feedforward_multiple": enc_cfg["feedforward_multiple"],
-            "conv_params": enc_cfg["conv_params"],
-            "activation": enc_cfg["activation"],
-            "streaming_contexts_ms": list(STREAMING_CONTEXTS_MS),
-            "left_context": STREAMING_LEFT_CONTEXT,
-        },
-        "head": {
-            "type": head_type,
-            "mode": head,
-            "num_classes": V4_CTC_CLASSES if head_type == "ctc" else V4_RNNT_CLASSES,
-        },
-        "preprocessor": {
-            "sample_rate": 16000,
-            "n_mels": 64,
-            "hop_length": 160,
-            "win_length": 320,
-            "n_fft": 320,
-            "center": False,
-        },
-        "total_parameters": total,
-    }
-    if head_type == "ctc":
-        config_out["vocabulary"] = pt_cfg["decodings"][head]["vocabulary"]
-    else:
-        config_out["tokenizer"] = "tokenizer.model"
+    if head_type == "rnnt":
         assert tok_path is not None
-        shutil.copy2(tok_path, os.path.join(output_dir, "tokenizer.model"))
+        shutil.copy2(tok_path, os.path.join(output_dir, tokenizer_filename))
 
-    with open(os.path.join(output_dir, "config.json"), "w", encoding="utf-8") as f:
-        json.dump(config_out, f, ensure_ascii=False, indent=2)
-        f.write("\n")
+    total = sum(v.size for v in weights.values())
+    if filename == "weights.safetensors":
+        enc_cfg = pt_cfg["encoder"]
+        config_out = {
+            "model_type": "gigaam_mlx",
+            "version": version,
+            "model_variant": model_name,
+            "architecture": "zapformer",
+            "framework": "mlx",
+            "source_repo": source_repo,
+            "source_branch": revision,
+            "source_revision": source_sha,
+            "encoder": {
+                "in_channels": enc_cfg["in_channels"],
+                "frontend_channels": enc_cfg["frontend_channels"],
+                "downsampling_factor": enc_cfg["downsampling_factor"],
+                "encoder_dim": enc_cfg["encoder_dim"],
+                "num_encoder_layers": enc_cfg["num_encoder_layers"],
+                "num_heads": enc_cfg["num_heads"],
+                "query_head_dim": enc_cfg["query_head_dim"],
+                "value_head_dim": enc_cfg["value_head_dim"],
+                "feedforward_multiple": enc_cfg["feedforward_multiple"],
+                "conv_params": enc_cfg["conv_params"],
+                "activation": enc_cfg.get("activation", "swish"),
+                "streaming_contexts_ms": list(STREAMING_CONTEXTS_MS),
+                "left_context": STREAMING_LEFT_CONTEXT,
+            },
+            "head": {
+                "type": head_type,
+                "mode": head,
+                "num_classes": num_classes,
+            },
+            "preprocessor": {
+                "sample_rate": 16000,
+                "n_mels": 64,
+                "hop_length": 160,
+                "win_length": 320,
+                "n_fft": 320,
+                "center": False,
+            },
+            "total_parameters": total,
+        }
+        if head_type == "ctc":
+            config_out["vocabulary"] = pt_cfg["decodings"][head]["vocabulary"]
+        else:
+            config_out["tokenizer"] = tokenizer_filename
+            max_syms = pt_cfg["decodings"][head].get("max_symbols_per_step")
+            if max_syms is not None:
+                config_out["head"]["max_symbols_per_step"] = int(max_syms)
+        if "language_conditioning" in pt_cfg:
+            config_out["language_conditioning"] = pt_cfg["language_conditioning"]
+
+        with open(os.path.join(output_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(config_out, f, ensure_ascii=False, indent=2)
+            f.write("\n")
 
     print(f"Done! {len(weights)} tensors, {total:,} parameters")
+    return out_path
+
+
+def convert_v4_model(
+    model_name: str = "v4_e2e_ctc",
+    output_dir: str = ".",
+    head: str = "e2e",
+    filename: str = "weights.safetensors",
+    tokenizer_filename: Optional[str] = None,
+) -> str:
+    """Download ai-sage/GigaAM-v4 safetensors and convert to MLX format."""
+    from .zapformer import GigaAMv4MLX, V4_CTC_CLASSES, V4_RNNT_CLASSES
+
+    head_type = "ctc" if "ctc" in model_name else "rnnt"
+    return _convert_zapformer_hf_repo(
+        source_repo="ai-sage/GigaAM-v4",
+        revision=head_type,
+        model_name=model_name,
+        version="v4",
+        head=head,
+        head_type=head_type,
+        ref_model=GigaAMv4MLX(model_type=head_type),
+        num_classes=V4_CTC_CLASSES if head_type == "ctc" else V4_RNNT_CLASSES,
+        output_dir=output_dir,
+        filename=filename,
+        tokenizer_filename=tokenizer_filename,
+    )
+
+
+def convert_multilingual_v2_model(
+    output_dir: str = ".",
+    head: str = "e2e",
+    filename: str = "weights.safetensors",
+    tokenizer_filename: Optional[str] = None,
+) -> str:
+    """Download ai-sage/GigaAM-Multilingual-v2 safetensors and convert to MLX format."""
+    from .zapformer import GigaAMMultilingualV2MLX, MULTILINGUAL_V2_RNNT_CLASSES
+
+    if head != "e2e":
+        raise ValueError(f"Only head='e2e' is supported for multilingual_v2_rnnt, got {head!r}")
+
+    return _convert_zapformer_hf_repo(
+        source_repo="ai-sage/GigaAM-Multilingual-v2",
+        revision="rnnt",
+        model_name=f"multilingual_v2_{head}_rnnt" if head != "e2e" else "multilingual_v2_rnnt",
+        version="multilingual_v2",
+        head=head,
+        head_type="rnnt",
+        ref_model=GigaAMMultilingualV2MLX(),
+        num_classes=MULTILINGUAL_V2_RNNT_CLASSES,
+        output_dir=output_dir,
+        filename=filename,
+        tokenizer_filename=tokenizer_filename,
+    )
 
 
 # ── v3 Converter (PyTorch gigaam package) ────────────────────────
@@ -521,7 +605,14 @@ def main():
     parser.add_argument(
         "--model",
         default="v4_e2e_ctc",
-        choices=["v4_e2e_ctc", "v4_e2e_rnnt", "v3_e2e_ctc", "v3_e2e_rnnt", "vad"],
+        choices=[
+            "v4_e2e_ctc",
+            "v4_e2e_rnnt",
+            "v3_e2e_ctc",
+            "v3_e2e_rnnt",
+            "multilingual_v2_rnnt",
+            "vad",
+        ],
         help="GigaAM model name (default: v4_e2e_ctc)",
     )
     parser.add_argument(
@@ -532,12 +623,28 @@ def main():
     parser.add_argument(
         "--filename",
         default="weights.safetensors",
-        help="Output weights filename for --model vad (default: weights.safetensors)",
+        help="Output weights filename for v4/multilingual_v2/vad (default: weights.safetensors)",
+    )
+    parser.add_argument(
+        "--tokenizer-filename",
+        default=None,
+        help="Output tokenizer filename for RNNT models",
     )
     args = parser.parse_args()
 
     if args.model.startswith("v4_"):
-        convert_v4_model(args.model, args.output_dir)
+        convert_v4_model(
+            args.model,
+            args.output_dir,
+            filename=args.filename,
+            tokenizer_filename=args.tokenizer_filename,
+        )
+    elif args.model == "multilingual_v2_rnnt":
+        convert_multilingual_v2_model(
+            output_dir=args.output_dir,
+            filename=args.filename,
+            tokenizer_filename=args.tokenizer_filename,
+        )
     elif args.model == "vad":
         convert_vad_model(output_dir=args.output_dir, filename=args.filename)
     else:

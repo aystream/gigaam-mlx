@@ -1,13 +1,21 @@
-"""GigaAM v4 e2e — Zapformer encoder (full-context + streaming) + CTC/RNNT on Apple MLX."""
+"""GigaAM v4 & Multilingual-v2 — Zapformer encoder (full-context + streaming) + CTC/RNNT on Apple MLX."""
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Callable, List, Optional, Sequence, Tuple, Union
+import warnings
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
 from .audio import HOP_LENGTH, SAMPLE_RATE, WIN_LENGTH, compute_mel
+from .language import (
+    MULTILINGUAL_V2_LANGUAGES,
+    LanguageEmbedding,
+    LanguageFiLM,
+    LanguageLateFusion,
+    LanguageSpec,
+)
 from .model import (
     CTCHead,
     RNNTDecoder,
@@ -61,7 +69,29 @@ class CharTokenizer:
         return len(self.vocab)
 
 
-# ── Zapformer Norms, Projections & Interleaved RoPE ──────────────
+# ── Zapformer Activations, Norms, Projections & Interleaved RoPE ──
+
+def swish_l(x: mx.array) -> mx.array:
+    return (
+        nn.silu(0.639521598815918 * x - 2.087040662765503)
+        - 0.021007252857089043 * x
+        + 0.2303316444158554
+    )
+
+
+def swish_r(x: mx.array) -> mx.array:
+    return (
+        nn.silu(0.683202862739563 * x - 0.31602001190185547)
+        - 0.012898006476461887 * x
+        + 0.133248575988922
+    )
+
+
+def _zap_activation(name: str, variant: str = "r") -> Callable[[mx.array], mx.array]:
+    if name.lower() == "silu":
+        return nn.silu
+    return swish_l if variant == "l" else swish_r
+
 
 class RMSNorm(nn.Module):
     """Per-feature RMSNorm matching PyTorch RMSNormTorch."""
@@ -168,23 +198,24 @@ class ZapformerStreamState:
 class ZapformerConvNeXt(nn.Module):
     """Causal 2D ConvNeXt block operating on NHWC tensors."""
 
-    def __init__(self, channels: int = 64):
+    def __init__(self, channels: int = 64, activation: str = "silu"):
         super().__init__()
         self.depthwise_conv = nn.Conv2d(channels, channels, kernel_size=3, groups=channels, padding=0)
         self.pointwise_conv1 = nn.Conv2d(channels, channels * 3, kernel_size=1)
         self.pointwise_conv2 = nn.Conv2d(channels * 3, channels, kernel_size=1)
+        self._act = _zap_activation(activation, "l")
 
     def __call__(self, x: mx.array) -> mx.array:
         residual = x
         x = mx.pad(x, [(0, 0), (2, 0), (1, 1), (0, 0)])
         x = self.depthwise_conv(x)
-        x = nn.silu(self.pointwise_conv1(x))
+        x = self._act(self.pointwise_conv1(x))
         return residual + self.pointwise_conv2(x)
 
     def stream_forward(self, x: mx.array, past: mx.array) -> mx.array:
         joined = mx.concatenate([past, x], axis=1)
         y = self.depthwise_conv(mx.pad(joined, [(0, 0), (0, 0), (1, 1), (0, 0)]))
-        y = nn.silu(self.pointwise_conv1(y))
+        y = self._act(self.pointwise_conv1(y))
         return x + self.pointwise_conv2(y)
 
 
@@ -196,15 +227,17 @@ class ZapformerFrontend(nn.Module):
         feat_in: int = 64,
         dim: int = 768,
         channels: Tuple[int, int, int] = (16, 32, 64),
+        activation: str = "silu",
     ):
         super().__init__()
         c1, c2, c3 = channels
         self.conv1 = nn.Conv2d(1, c1, kernel_size=3, stride=1, padding=0)
         self.conv2 = nn.Conv2d(c1, c2, kernel_size=3, stride=2, padding=(1, 0))
         self.conv3 = nn.Conv2d(c2, c3, kernel_size=3, stride=2, padding=(1, 0))
-        self.convnext = ZapformerConvNeXt(c3)
+        self.convnext = ZapformerConvNeXt(c3, activation=activation)
         freq_out = ((feat_in - 1) // 2 - 1) // 2
         self.out = nn.Linear(c3 * freq_out, dim)
+        self._act = _zap_activation(activation, "r")
 
     def _flatten_nhwc(self, x: mx.array) -> mx.array:
         B, T, F, C = x.shape
@@ -215,9 +248,9 @@ class ZapformerFrontend(nn.Module):
     ) -> Tuple[mx.array, Union[int, mx.array]]:
         if lengths is None:
             x = mx.expand_dims(x, axis=-1)  # (B, T, 64, 1)
-            x = nn.silu(self.conv1(mx.pad(x, [(0, 0), (2, 0), (1, 1), (0, 0)])))
-            x = nn.silu(self.conv2(x))
-            x = nn.silu(self.conv3(x))
+            x = self._act(self.conv1(mx.pad(x, [(0, 0), (2, 0), (1, 1), (0, 0)])))
+            x = self._act(self.conv2(x))
+            x = self._act(self.conv3(x))
             x = self.convnext(x)
             x = self._flatten_nhwc(x)
             return self.out(x), x.shape[1]
@@ -226,15 +259,15 @@ class ZapformerFrontend(nn.Module):
         valid = mx.arange(x.shape[1])[None, :] < cur_len[:, None]
         x = mx.expand_dims(x * valid[..., None].astype(x.dtype), axis=-1)
 
-        x = nn.silu(self.conv1(mx.pad(x, [(0, 0), (2, 0), (1, 1), (0, 0)])))
+        x = self._act(self.conv1(mx.pad(x, [(0, 0), (2, 0), (1, 1), (0, 0)])))
         x = x * valid[:, :, None, None].astype(x.dtype)
 
-        x = nn.silu(self.conv2(x))
+        x = self._act(self.conv2(x))
         cur_len = (cur_len + 1) // 2
         valid = mx.arange(x.shape[1])[None, :] < cur_len[:, None]
         x = x * valid[:, :, None, None].astype(x.dtype)
 
-        x = nn.silu(self.conv3(x))
+        x = self._act(self.conv3(x))
         cur_len = (cur_len + 1) // 2
         valid = mx.arange(x.shape[1])[None, :] < cur_len[:, None]
         x = x * valid[:, :, None, None].astype(x.dtype)
@@ -266,7 +299,7 @@ class ZapformerFrontend(nn.Module):
             else:
                 # Past frame replaces PyTorch's temporal padding=1; keep spatial padding=0.
                 x = mx.conv2d(joined, conv.weight, stride=(2, 2), padding=(0, 0)) + conv.bias
-            x = nn.silu(x)
+            x = self._act(x)
             if i > 0:
                 L = (L + 1) // 2
             valid = mx.arange(x.shape[1]) < L
@@ -287,13 +320,14 @@ class ZapformerFrontend(nn.Module):
 
 
 class ZapformerFeedForward(nn.Module):
-    def __init__(self, dim: int, multiple: int):
+    def __init__(self, dim: int, multiple: int, activation: str = "silu"):
         super().__init__()
         self.in_proj = nn.Linear(dim, dim * multiple)
         self.out_proj = nn.Linear(dim * multiple, dim)
+        self._act = _zap_activation(activation, "r")
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.out_proj(nn.silu(self.in_proj(x)))
+        return self.out_proj(self._act(self.in_proj(x)))
 
 
 class ZapformerAttention(nn.Module):
@@ -346,9 +380,9 @@ class ZapformerAttention(nn.Module):
 
 
 class ZapformerConvolution(nn.Module):
-    """Depthwise Conv1d + context-weighted mean pooling + gated SiLU projection."""
+    """Depthwise Conv1d + context-weighted mean pooling + gated activation projection."""
 
-    def __init__(self, dim: int, kernel: int = 5):
+    def __init__(self, dim: int, kernel: int = 5, activation: str = "silu"):
         super().__init__()
         self.radius = (kernel - 1) // 2
         self.in_proj = nn.Linear(dim, 2 * dim)
@@ -357,6 +391,7 @@ class ZapformerConvolution(nn.Module):
         )
         self.weighted_mean_weights = mx.zeros((dim,))
         self.out_proj = nn.Linear(dim, dim)
+        self._act = _zap_activation(activation, "r")
 
     def __call__(self, x: mx.array, valid: mx.array) -> mx.array:
         x, gate = mx.split(self.in_proj(x), 2, axis=-1)
@@ -369,7 +404,7 @@ class ZapformerConvolution(nn.Module):
         ).astype(x.dtype) * self.weighted_mean_weights
 
         y = self.depthwise_conv(x)
-        return self.out_proj(nn.silu((y + mean) * mx.sigmoid(gate)))
+        return self.out_proj(self._act((y + mean) * mx.sigmoid(gate)))
 
     def stream_forward(
         self,
@@ -409,18 +444,29 @@ class ZapformerConvolution(nn.Module):
             visible = (phase + j < conv_chunk).astype(x.dtype)[None, :, None]
             y = y + padded[:, j : j + T_s, :] * w[:, radius + j, 0][None, None, :] * visible
 
-        return self.out_proj(nn.silu((y + mean) * mx.sigmoid(gate)))
+        return self.out_proj(self._act((y + mean) * mx.sigmoid(gate)))
 
 
 class ZapformerLayer(nn.Module):
     def __init__(
-        self, dim: int, heads: int, qdim: int, vdim: int, multiple: int, kernel: int
+        self,
+        dim: int,
+        heads: int,
+        qdim: int,
+        vdim: int,
+        multiple: int,
+        kernel: int,
+        activation: str = "silu",
     ):
         super().__init__()
-        self.feed_forward1 = ZapformerFeedForward(dim, multiple)
+        self.feed_forward1 = ZapformerFeedForward(dim, multiple, activation=activation)
         self.self_attn = ZapformerAttention(dim, heads, qdim, vdim)
-        self.conv_module = ZapformerConvolution(dim, kernel) if kernel > 0 else None
-        self.feed_forward2 = ZapformerFeedForward(dim, multiple) if kernel > 0 else None
+        self.conv_module = (
+            ZapformerConvolution(dim, kernel, activation=activation) if kernel > 0 else None
+        )
+        self.feed_forward2 = (
+            ZapformerFeedForward(dim, multiple, activation=activation) if kernel > 0 else None
+        )
         self.norm = RMSNorm(dim)
 
     def __call__(
@@ -500,11 +546,12 @@ class ZapformerStack(nn.Module):
         vdim: int,
         multiple: int,
         kernel: int,
+        activation: str = "silu",
     ):
         super().__init__()
         self.proj = OrthogonalLinear(input_dim, dim)
         self.layers = [
-            ZapformerLayer(dim, heads, qdim, vdim, multiple, kernel)
+            ZapformerLayer(dim, heads, qdim, vdim, multiple, kernel, activation=activation)
             for _ in range(n_layers)
         ]
         self.residual_scales = mx.zeros((n_layers + 1,))
@@ -518,6 +565,7 @@ class ZapformerStack(nn.Module):
         valid: mx.array,
         attn_mask: Optional[mx.array],
         all_masked: Optional[mx.array] = None,
+        layer_hook: Optional[Callable[[mx.array, int], mx.array]] = None,
     ) -> mx.array:
         residual = x
         x = self.proj(x)
@@ -525,6 +573,8 @@ class ZapformerStack(nn.Module):
         x = self.input_scale * x
         for i, layer in enumerate(self.layers):
             x = layer(x, cos, sin, valid, attn_mask, all_masked=all_masked)
+            if layer_hook is not None:
+                x = layer_hook(x, i)
             bypass = bypass + self.residual_scales[i + 1] * x
         return residual + self.proj(bypass, transpose=True)
 
@@ -538,6 +588,16 @@ DEFAULT_ZAPFORMER_STAGES = (
     (1, 768, 4, 12, 32, 32, 4, 5),
 )
 
+MULTILINGUAL_V2_FRONTEND_CHANNELS = (16, 64, 128)
+MULTILINGUAL_V2_EMBED_DIM = 1024
+MULTILINGUAL_V2_STAGES = (
+    (1, 1024, 7, 16, 64, 64, 4, 5),
+    (2, 1280, 12, 20, 64, 64, 3, 3),
+    (1, 1024, 6, 16, 64, 64, 4, 5),
+)
+MULTILINGUAL_V2_RNNT_CLASSES = 4027
+MULTILINGUAL_V2_MAX_SYMBOLS = 3
+
 
 class ZapformerEncoder(nn.Module):
     """3-stage Zapformer encoder supporting full-context and causal chunked streaming."""
@@ -548,22 +608,33 @@ class ZapformerEncoder(nn.Module):
         frontend_channels: Tuple[int, int, int] = (16, 32, 64),
         embed_dim: int = 768,
         stages: Tuple[Tuple[int, int, int, int, int, int, int, int], ...] = DEFAULT_ZAPFORMER_STAGES,
+        activation: str = "silu",
+        language_film: Optional[LanguageFiLM] = None,
     ):
         super().__init__()
         self.feat_in = feat_in
         self.feat_out = embed_dim
         self.downsampling_factor = tuple(s[0] for s in stages)
         self.qdims = tuple(s[4] for s in stages)
+        self.layer_dims = [dim for (_, dim, layers, _, _, _, _, _) in stages for _ in range(layers)]
+        self.language_film = language_film
 
-        self.encoder_embed = ZapformerFrontend(feat_in, embed_dim, frontend_channels)
+        self.encoder_embed = ZapformerFrontend(
+            feat_in, embed_dim, frontend_channels, activation=activation
+        )
         self.encoders = [
-            ZapformerStack(ds * embed_dim, dim, layers, heads, qdim, vdim, mult, kernel)
+            ZapformerStack(
+                ds * embed_dim, dim, layers, heads, qdim, vdim, mult, kernel, activation=activation
+            )
             for (ds, dim, layers, heads, qdim, vdim, mult, kernel) in stages
         ]
         self.out_norm = ScalarRmsNorm()
 
     def __call__(
-        self, features: mx.array, lengths: Optional[mx.array] = None
+        self,
+        features: mx.array,
+        lengths: Optional[mx.array] = None,
+        lang_embedding: Optional[mx.array] = None,
     ) -> Tuple[mx.array, Union[int, mx.array]]:
         """Encode mel spectrogram (B, T, 64). Pass `lengths` for variable-length batches."""
         features = features.astype(self.out_norm.scale.dtype)
@@ -592,6 +663,8 @@ class ZapformerEncoder(nn.Module):
         else:
             valid_full = mx.arange(T_pad)[None, :] < original_t
 
+        layer_offset = 0
+        film = self.language_film
         for ds, qdim, stack in zip(self.downsampling_factor, self.qdims, self.encoders):
             if ds > 1:
                 x = x * valid_full[..., None].astype(x.dtype)
@@ -604,7 +677,13 @@ class ZapformerEncoder(nn.Module):
             else:
                 all_masked = None
                 attn_mask = valid[:, None, None, :] if (pad_t > 0 and ds == 1) else None
-            x = stack(x, cos, sin, valid, attn_mask, all_masked=all_masked)
+            hook = (
+                (lambda value, index, off=layer_offset: film(value, off + index, lang_embedding))
+                if film is not None and lang_embedding is not None
+                else None
+            )
+            x = stack(x, cos, sin, valid, attn_mask, all_masked=all_masked, layer_hook=hook)
+            layer_offset += len(stack.layers)
             x = x.reshape(B, -1, x.shape[-1] // ds)
 
         out = self.out_norm(x[:, :original_t, :])
@@ -627,6 +706,7 @@ class ZapformerEncoder(nn.Module):
         mel_chunk: mx.array,
         state: ZapformerStreamState,
         final: bool = False,
+        lang_embedding: Optional[mx.array] = None,
     ) -> Tuple[mx.array, int, ZapformerStreamState]:
         dtype = self.out_norm.scale.dtype
         mel_chunk = mel_chunk.astype(dtype)
@@ -657,6 +737,7 @@ class ZapformerEncoder(nn.Module):
         valid_full = mx.arange(x.shape[1])[None, :] < encoded_len
 
         idx = 0
+        film = self.language_film
         for ds, stack in zip(self.downsampling_factor, self.encoders):
             if ds > 1:
                 x = x * valid_full[..., None].astype(x.dtype)
@@ -668,6 +749,8 @@ class ZapformerEncoder(nn.Module):
             valid_ds = valid_full[:, ::ds]
             for i, layer in enumerate(stack.layers):
                 x = layer.stream_forward(x, state.layers[idx], state, ds, valid_ds)
+                if film is not None and lang_embedding is not None:
+                    x = film(x, idx, lang_embedding)
                 bypass = bypass + stack.residual_scales[i + 1] * x
                 idx += 1
             x = original + stack.proj(bypass, transpose=True)
@@ -689,7 +772,7 @@ class ZapformerEncoder(nn.Module):
 # ── Stateful Streaming Wrapper ───────────────────────────────────
 
 class GigaAMStream:
-    """Stateful mono PCM streaming recognizer for GigaAM-v4."""
+    """Stateful mono PCM streaming recognizer for GigaAM-v4 and Multilingual-v2."""
 
     def __init__(
         self,
@@ -697,6 +780,7 @@ class GigaAMStream:
         tokenizer,
         future_context_ms: int = 320,
         word_timestamps: bool = False,
+        language=None,
     ):
         if future_context_ms not in STREAMING_CONTEXTS_MS:
             raise ValueError(
@@ -706,13 +790,31 @@ class GigaAMStream:
         self.tokenizer = tokenizer
         self.future_context_ms = future_context_ms
         self.word_timestamps = word_timestamps
+        self.language = language
         self._chunk_size = future_context_ms // FRAME_SHIFT_MS
+        self._warn_if_unsupported_language(language)
+        self.reset()
+
+    def _warn_if_unsupported_language(self, language) -> None:
+        if language is not None and self.model.language_embedding is None:
+            warnings.warn(
+                f"language='{language}' is only supported for multilingual_v2 models; ignoring.",
+                stacklevel=3,
+            )
+
+    def set_language(self, language: Optional[LanguageSpec]) -> None:
+        """Set target language tag/mixture (e.g. 'auto', 'ru', 'en', 'kk') and reset state."""
+        self._warn_if_unsupported_language(language)
+        self.model.encode_language(language, 1)
+        self.language = language
         self.reset()
 
     def reset(self) -> None:
+        lang_emb = self.model.encode_language(self.language, 1)
         self.encoder_state = self.model.encoder.create_stream_state(
             self._chunk_size, STREAMING_LEFT_CONTEXT
         )
+        self._lang_embedding = lang_emb
         self._wave = np.empty(0, dtype=np.float32)
         self._samples = 0
         self._tokens: List[int] = []
@@ -793,8 +895,10 @@ class GigaAMStream:
 
         mel_mx = self._packet_mel(pcm_chunk)
         encoded, seq_len, self.encoder_state = self.model.encoder.stream_forward(
-            mel_mx, self.encoder_state, final=final
+            mel_mx, self.encoder_state, final=final, lang_embedding=self._lang_embedding
         )
+        if seq_len > 0 and self.model.language_fusion is not None and self._lang_embedding is not None:
+            encoded = self.model.language_fusion(encoded, self._lang_embedding)
         if seq_len > 0:
             if self.model.model_type == "ctc":
                 new_tokens, new_frames, self._ctc_prev = ctc_greedy_decode_step_with_frames(
@@ -817,6 +921,7 @@ class GigaAMStream:
                     self.model.joint,
                     encoded,
                     seq_len,
+                    max_symbols=self.model.max_symbols_per_step,
                     last_label=self._rnnt_last_label,
                     state=self._rnnt_state,
                     pred_p=self._rnnt_pred_p,
@@ -864,7 +969,7 @@ class GigaAMStream:
         return self.transcribe_partial(np.empty(0, dtype=np.float32), final=True)
 
 
-# ── Full v4 Model ────────────────────────────────────────────────
+# ── Full v4 & Multilingual-v2 Models ─────────────────────────────
 
 class GigaAMv4MLX(nn.Module):
     """
@@ -874,35 +979,95 @@ class GigaAMv4MLX(nn.Module):
     Supports full-context and streaming (160/320/640 ms) with CTC or RNNT heads.
     """
 
-    def __init__(self, model_type: str = "ctc"):
+    def __init__(
+        self,
+        model_type: str = "ctc",
+        *,
+        frontend_channels: Tuple[int, int, int] = (16, 32, 64),
+        embed_dim: int = 768,
+        stages: Tuple[Tuple[int, int, int, int, int, int, int, int], ...] = DEFAULT_ZAPFORMER_STAGES,
+        activation: str = "silu",
+        num_classes: Optional[int] = None,
+        max_symbols_per_step: int = 10,
+        language_conditioning: bool = False,
+        default_language: Optional[LanguageSpec] = None,
+    ):
         super().__init__()
         self.model_type = model_type
-        self.encoder = ZapformerEncoder()
+        self.max_symbols_per_step = max_symbols_per_step
+        self.default_language = default_language
+
+        layer_dims = [dim for (_, dim, layers, _, _, _, _, _) in stages for _ in range(layers)]
+        language_film = (
+            LanguageFiLM(layer_dims, embedding_dim=128, every_n=4, placement="every_n")
+            if language_conditioning
+            else None
+        )
+        self.encoder = ZapformerEncoder(
+            frontend_channels=frontend_channels,
+            embed_dim=embed_dim,
+            stages=stages,
+            activation=activation,
+            language_film=language_film,
+        )
+        if language_conditioning:
+            self.language_embedding: Optional[LanguageEmbedding] = LanguageEmbedding(
+                languages=MULTILINGUAL_V2_LANGUAGES,
+                num_slots=32,
+                embedding_dim=128,
+                default_tag=default_language,
+            )
+            self.language_fusion: Optional[LanguageLateFusion] = LanguageLateFusion(
+                width=embed_dim,
+                embedding_dim=128,
+                hidden=2048,
+            )
+        else:
+            self.language_embedding = None
+            self.language_fusion = None
 
         if model_type == "ctc":
-            self.num_classes = V4_CTC_CLASSES
-            self.head = CTCHead(feat_in=768, num_classes=V4_CTC_CLASSES)
+            self.num_classes = V4_CTC_CLASSES if num_classes is None else num_classes
+            self.head = CTCHead(feat_in=embed_dim, num_classes=self.num_classes)
         elif model_type == "rnnt":
-            self.num_classes = V4_RNNT_CLASSES
-            self.decoder = RNNTDecoder(pred_hidden=320, num_classes=V4_RNNT_CLASSES)
+            self.num_classes = V4_RNNT_CLASSES if num_classes is None else num_classes
+            self.decoder = RNNTDecoder(pred_hidden=320, num_classes=self.num_classes)
             self.joint = RNNTJoint(
-                enc_hidden=768, pred_hidden=320,
-                joint_hidden=320, num_classes=V4_RNNT_CLASSES,
+                enc_hidden=embed_dim,
+                pred_hidden=320,
+                joint_hidden=320,
+                num_classes=self.num_classes,
             )
         else:
             raise ValueError(f"Unknown model_type: {model_type}. Use 'ctc' or 'rnnt'.")
 
+    def encode_language(self, language=None, batch_size: int = 1) -> Optional[mx.array]:
+        """Encode language tag(s)/mixtures if the model is language-conditioned."""
+        if self.language_embedding is None:
+            return None
+        resolved = self.default_language if language is None else language
+        return self.language_embedding(resolved, batch_size=batch_size)
+
     def encode(
-        self, features: mx.array, lengths: Optional[mx.array] = None
+        self,
+        features: mx.array,
+        lengths: Optional[mx.array] = None,
+        language=None,
     ) -> Tuple[mx.array, Union[int, mx.array]]:
         """Run Zapformer encoder in full-context mode. Input: (B, T, 64) mel spectrogram."""
-        return self.encoder(features, lengths=lengths)
+        lang_emb = self.encode_language(language, features.shape[0])
+        encoded, out_lens = self.encoder(features, lengths=lengths, lang_embedding=lang_emb)
+        if self.language_fusion is not None and lang_emb is not None and encoded.shape[2] > 0:
+            encoded = self.language_fusion(encoded, lang_emb)
+        return encoded, out_lens
 
     def decode(self, encoded: mx.array, seq_len: int) -> List[int]:
         """Decode using the model's head (CTC or RNNT)."""
         if self.model_type == "ctc":
             return ctc_greedy_decode(self.head, encoded, seq_len, self.num_classes - 1)
-        return rnnt_greedy_decode(self.decoder, self.joint, encoded, seq_len)
+        return rnnt_greedy_decode(
+            self.decoder, self.joint, encoded, seq_len, max_symbols=self.max_symbols_per_step
+        )
 
     def decode_with_timestamps(
         self, encoded: mx.array, seq_len: int
@@ -914,7 +1079,7 @@ class GigaAMv4MLX(nn.Module):
             )
             return tokens, frames
         tokens, frames, _, _, _, _ = rnnt_greedy_decode_step_with_frames(
-            self.decoder, self.joint, encoded, seq_len
+            self.decoder, self.joint, encoded, seq_len, max_symbols=self.max_symbols_per_step
         )
         return tokens, frames
 
@@ -926,10 +1091,16 @@ class GigaAMv4MLX(nn.Module):
             return ctc_greedy_decode_batch(
                 self.head, encoded, seq_lens, self.num_classes - 1
             )
-        return rnnt_greedy_decode_batch(self.decoder, self.joint, encoded, seq_lens)
+        return rnnt_greedy_decode_batch(
+            self.decoder, self.joint, encoded, seq_lens, max_symbols=self.max_symbols_per_step
+        )
 
     def create_stream(
-        self, tokenizer, future_context_ms: int = 320, word_timestamps: bool = False
+        self,
+        tokenizer,
+        future_context_ms: int = 320,
+        word_timestamps: bool = False,
+        language=None,
     ) -> GigaAMStream:
         """Create a stateful streaming recognizer for 16 kHz mono PCM chunks."""
         return GigaAMStream(
@@ -937,7 +1108,30 @@ class GigaAMv4MLX(nn.Module):
             tokenizer,
             future_context_ms=future_context_ms,
             word_timestamps=word_timestamps,
+            language=language,
         )
 
     def ctc_decode(self, encoded: mx.array, seq_len: int) -> List[int]:
         return ctc_greedy_decode(self.head, encoded, seq_len, self.num_classes - 1)
+
+
+class GigaAMMultilingualV2MLX(GigaAMv4MLX):
+    """
+    GigaAM Multilingual v2 e2e on Apple MLX.
+
+    771M active parameter (774M upstream checkpoint) Zapformer RNN-T supporting 21
+    languages with FiLM + late-fusion language conditioning and 160/320/640 ms streaming.
+    """
+
+    def __init__(self, default_language: Optional[LanguageSpec] = None):
+        super().__init__(
+            model_type="rnnt",
+            frontend_channels=MULTILINGUAL_V2_FRONTEND_CHANNELS,
+            embed_dim=MULTILINGUAL_V2_EMBED_DIM,
+            stages=MULTILINGUAL_V2_STAGES,
+            activation="swish",
+            num_classes=MULTILINGUAL_V2_RNNT_CLASSES,
+            max_symbols_per_step=MULTILINGUAL_V2_MAX_SYMBOLS,
+            language_conditioning=True,
+            default_language=default_language,
+        )

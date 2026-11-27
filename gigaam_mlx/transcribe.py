@@ -5,15 +5,17 @@ import json
 import os
 import time
 from typing import Optional, Sequence, Union
+import warnings
 
 import mlx.core as mx
 import numpy as np
 
 from .audio import WIN_LENGTH, compute_mel, load_audio, split_audio
+from .language import LanguageEmbedding, LanguageSpec
 from .model import GigaAMMLX
 from .timestamps import compute_frame_shift, frames_to_words
 from .vad import GigaAMVADMLX, segment_audio_vad
-from .zapformer import GigaAMv4MLX
+from .zapformer import GigaAMMultilingualV2MLX, GigaAMv4MLX
 
 MODEL_CHOICES = [
     "ctc",
@@ -26,6 +28,11 @@ MODEL_CHOICES = [
     "v4_e2e_rnnt",
     "v3_e2e_ctc",
     "v3_e2e_rnnt",
+    "multilingual",
+    "multilingual_rnnt",
+    "multilingual_v2",
+    "multilingual_v2_rnnt",
+    "v2_multilingual_rnnt",
 ]
 
 MEL_BUCKET_FRAMES = 256
@@ -117,7 +124,7 @@ def _build_segment(
 
 def transcribe_file(
     audio_path: str,
-    model: Optional[Union[GigaAMMLX, GigaAMv4MLX]] = None,
+    model: Optional[Union[GigaAMMLX, GigaAMv4MLX, GigaAMMultilingualV2MLX]] = None,
     tokenizer=None,
     model_type: str = "ctc",
     repo_id: Optional[str] = None,
@@ -129,6 +136,7 @@ def transcribe_file(
     vad_model: Optional[str] = None,
     vad_batch_size: int = 32,
     max_chunk_sec: float = 20.0,
+    language: Optional[LanguageSpec] = None,
 ) -> list[dict]:
     """
     Transcribe an audio or video file.
@@ -137,7 +145,7 @@ def transcribe_file(
         audio_path: Path to audio/video file
         model: Pre-loaded model (loads from HF if None)
         tokenizer: Pre-loaded tokenizer
-        model_type: Model variant or alias ("ctc", "rnnt", "v4_ctc", "v3_ctc", etc.)
+        model_type: Model variant or alias ("ctc", "rnnt", "multilingual", ...)
         repo_id: HuggingFace repo ID or local path (auto-selected if None)
         dtype: Optional runtime compute dtype ("float32" or "float16")
         verbose: Print progress
@@ -147,12 +155,23 @@ def transcribe_file(
         vad_model: Optional path or HF repo ID for VAD weights
         vad_batch_size: Number of 10s windows per VAD batch
         max_chunk_sec: Max chunk duration when using silence split_audio
+        language: Optional language tag/mixture for Multilingual-v2 ("auto", "ru", "en", ...)
 
     Returns:
         List of segments with 'start', 'end', 'text' (and optional 'words') keys
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+    if language is not None:
+        if model is None:
+            from . import _resolve_model_spec
+
+            _, resolved_version, _ = _resolve_model_spec(model_type)
+            if resolved_version == "multilingual_v2":
+                LanguageEmbedding(default_tag=language)
+        elif getattr(model, "language_embedding", None) is not None:
+            LanguageEmbedding(default_tag=language)
 
     def log(msg):
         if verbose:
@@ -161,9 +180,24 @@ def transcribe_file(
     # Resolve VAD before loading ASR weights so missing VAD fails fast.
     vad_inst = _resolve_vad_instance(vad, vad_model, repo_id)
 
+    preloaded_model = model is not None
     if model is None or tokenizer is None:
         from . import load_model
-        model, tokenizer = load_model(model_type=model_type, repo_id=repo_id, dtype=dtype)
+        model, tokenizer = load_model(
+            model_type=model_type, repo_id=repo_id, dtype=dtype, language=language
+        )
+
+    has_lang = getattr(model, "language_embedding", None) is not None
+    if language is not None and not has_lang and preloaded_model:
+        warnings.warn(
+            f"language='{language}' is only supported for multilingual_v2 models; ignoring.",
+            stacklevel=2,
+        )
+    if has_lang and language is not None:
+        # Validate language tag fail-fast before loading audio (also covers custom loaded model).
+        LanguageEmbedding(default_tag=language)
+        model.encode_language(language, 1)  # type: ignore[union-attr]
+    encode_kwargs = {"language": language} if (has_lang and language is not None) else {}
 
     log(f"Loading audio: {os.path.basename(audio_path)}")
     audio = load_audio(audio_path)
@@ -194,7 +228,7 @@ def transcribe_file(
                 continue
             mel_mx = mx.array(mel[np.newaxis])
 
-            encoded, seq_len = model.encode(mel_mx)
+            encoded, seq_len = model.encode(mel_mx, **encode_kwargs)
             mx.eval(encoded)
             tokens, frames = model.decode_with_timestamps(encoded, int(seq_len))
             seg = _build_segment(chunk, tokens, frames, int(seq_len), tokenizer, word_timestamps)
@@ -229,7 +263,7 @@ def transcribe_file(
             if len(prepared) == 1:
                 orig_idx, chunk, mel = prepared[0]
                 mel_mx = mx.array(mel[np.newaxis])
-                encoded, seq_len = model.encode(mel_mx)
+                encoded, seq_len = model.encode(mel_mx, **encode_kwargs)
                 mx.eval(encoded)
                 seq_lens = [int(seq_len)]
                 decoded = [model.decode_with_timestamps(encoded, seq_lens[0])]
@@ -242,7 +276,9 @@ def transcribe_file(
                 for j, (_, _, m) in enumerate(prepared):
                     batch_np[j, : m.shape[0], :] = m
                 encoded, out_lens = model.encode(
-                    mx.array(batch_np), lengths=mx.array(mel_lens, dtype=mx.int32)
+                    mx.array(batch_np),
+                    lengths=mx.array(mel_lens, dtype=mx.int32),
+                    **encode_kwargs,
                 )
                 mx.eval(encoded, out_lens)
                 seq_lens = [int(v) for v in out_lens.tolist()]
@@ -329,6 +365,11 @@ def main():
         help="Path or HF repo ID for VAD weights",
     )
     parser.add_argument(
+        "--language",
+        default=None,
+        help="Language tag or mixture for Multilingual-v2 (e.g. auto, ru, ru-en, '{\"ru\":0.7,\"en\":0.3}')",
+    )
+    parser.add_argument(
         "--word-timestamps",
         action="store_true",
         help="Include word-level timestamps and write .json output",
@@ -342,6 +383,15 @@ def main():
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error(f"--batch-size must be >= 1, got {args.batch_size}")
+
+    from . import _resolve_model_spec
+
+    _, resolved_version, _ = _resolve_model_spec(args.model_type)
+    if args.language is not None and resolved_version == "multilingual_v2":
+        try:
+            LanguageEmbedding(default_tag=args.language)
+        except ValueError as exc:
+            parser.error(f"invalid --language: {exc}")
 
     jobs = []
     for raw_path in args.input:
@@ -370,8 +420,9 @@ def main():
 
     from . import load_model
     model, tokenizer = load_model(
-        model_type=args.model_type, repo_id=args.model, dtype=args.dtype
+        model_type=args.model_type, repo_id=args.model, dtype=args.dtype, language=args.language
     )
+    effective_language = args.language if getattr(model, "language_embedding", None) is not None else None
 
     total_jobs = len(jobs)
     for idx, (input_path, output_dir, base_name) in enumerate(jobs, 1):
@@ -390,6 +441,7 @@ def main():
             word_timestamps=args.word_timestamps,
             vad=vad_inst if vad_inst is not None else False,
             vad_model=None if vad_inst is not None else args.vad_model,
+            language=effective_language,
         )
 
         if not segments:

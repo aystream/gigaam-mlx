@@ -6,20 +6,38 @@ import warnings
 import mlx.core as mx
 
 from .audio import compute_mel, load_audio
+from .language import (
+    MULTILINGUAL_V2_LANGUAGES,
+    LanguageEmbedding,
+    LanguageFiLM,
+    LanguageLateFusion,
+    LanguageSpec,
+)
 from .model import GigaAMMLX
 from .timestamps import compute_frame_shift, frames_to_words
 from .transcribe import transcribe_file
 from .vad import GigaAMVADMLX, segment_audio_vad, speech_timestamps
-from .zapformer import CharTokenizer, GigaAMStream, GigaAMv4MLX, V4_E2E_CTC_VOCAB
+from .zapformer import (
+    CharTokenizer,
+    GigaAMMultilingualV2MLX,
+    GigaAMStream,
+    GigaAMv4MLX,
+    V4_E2E_CTC_VOCAB,
+)
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "GigaAMMLX",
     "GigaAMv4MLX",
+    "GigaAMMultilingualV2MLX",
     "GigaAMVADMLX",
     "GigaAMStream",
     "CharTokenizer",
+    "LanguageEmbedding",
+    "LanguageFiLM",
+    "LanguageLateFusion",
+    "MULTILINGUAL_V2_LANGUAGES",
     "load_audio",
     "compute_mel",
     "compute_frame_shift",
@@ -43,6 +61,7 @@ REPOS = {
     "v4_e2e_rnnt": "aystream/GigaAM-v4-e2e-rnnt-mlx",
     "v3_e2e_ctc": "aystream/GigaAM-v3-e2e-ctc-mlx",
     "v3_e2e_rnnt": "aystream/GigaAM-v3-e2e-rnnt-mlx",
+    "multilingual_v2_rnnt": "aystream/GigaAM-Multilingual-v2-mlx",
 }
 
 ALIASES = {
@@ -52,6 +71,10 @@ ALIASES = {
     "v4_rnnt": "v4_e2e_rnnt",
     "v3_ctc": "v3_e2e_ctc",
     "v3_rnnt": "v3_e2e_rnnt",
+    "multilingual": "multilingual_v2_rnnt",
+    "multilingual_rnnt": "multilingual_v2_rnnt",
+    "multilingual_v2": "multilingual_v2_rnnt",
+    "v2_multilingual_rnnt": "multilingual_v2_rnnt",
 }
 
 
@@ -61,7 +84,12 @@ def _resolve_model_spec(model_type: str) -> Tuple[str, str, str]:
     if canonical not in REPOS or canonical in ("ctc", "rnnt"):
         valid = ", ".join(list(ALIASES) + [k for k in REPOS if k not in ("ctc", "rnnt")])
         raise ValueError(f"Unknown model_type '{model_type}'. Choose from: {valid}")
-    version = "v4" if canonical.startswith("v4_") else "v3"
+    if canonical == "multilingual_v2_rnnt":
+        version = "multilingual_v2"
+    elif canonical.startswith("v4_"):
+        version = "v4"
+    else:
+        version = "v3"
     head_type = "ctc" if canonical.endswith("_ctc") else "rnnt"
     return canonical, version, head_type
 
@@ -110,23 +138,27 @@ def _parse_dtype(dtype: Optional[Union[str, mx.Dtype]]) -> mx.Dtype:
     raise ValueError(f"Unsupported dtype '{dtype}'. Use 'float32', 'float16', mx.float32, or mx.float16.")
 
 
+_KEEP_FP32_PREFIXES = ("language_embedding.", "language_fusion.")
+
+
 def _cast_weights(weights: dict, dtype: Optional[Union[str, mx.Dtype]]) -> list[tuple[str, mx.array]]:
     target_mx_dtype = _parse_dtype(dtype)
-    return [
-        (
-            k,
-            v.astype(target_mx_dtype)
-            if mx.issubdtype(v.dtype, mx.floating) and v.dtype != target_mx_dtype
-            else v,
-        )
-        for k, v in weights.items()
-    ]
+    casted = []
+    for k, v in weights.items():
+        # Keep language embedding & FP32 late fusion in float32 (matching upstream fp16_encoder).
+        desired = mx.float32 if k.startswith(_KEEP_FP32_PREFIXES) else target_mx_dtype
+        if mx.issubdtype(v.dtype, mx.floating) and v.dtype != desired:
+            casted.append((k, v.astype(desired)))
+        else:
+            casted.append((k, v))
+    return casted
 
 
 def load_model(
     model_type: str = "ctc",
     repo_id: Optional[str] = None,
     dtype: Optional[Union[str, mx.Dtype]] = None,
+    language: Optional[LanguageSpec] = None,
 ):
     """
     Load GigaAM MLX model and tokenizer.
@@ -135,10 +167,13 @@ def load_model(
         model_type: Variant or alias:
             "ctc" / "rnnt" (GigaAM-v4 defaults),
             "v4_ctc", "v4_rnnt", "v4_e2e_ctc", "v4_e2e_rnnt",
-            "v3_ctc", "v3_rnnt", "v3_e2e_ctc", "v3_e2e_rnnt".
+            "v3_ctc", "v3_rnnt", "v3_e2e_ctc", "v3_e2e_rnnt",
+            "multilingual", "multilingual_rnnt", "multilingual_v2", "multilingual_v2_rnnt".
         repo_id: HuggingFace repo ID or local path (auto-selected if None)
         dtype: Optional runtime compute dtype ("float32" / mx.float32 or "float16" / mx.float16).
             Defaults to "float32" for exact numerical parity with PyTorch.
+        language: Optional default language tag/mixture for Multilingual-v2
+            (e.g. "auto", "ru", "en", "kk", ...).
 
     Returns:
         tuple: (model, tokenizer)
@@ -148,6 +183,9 @@ def load_model(
     from sentencepiece import SentencePieceProcessor
 
     canonical, version, head_type = _resolve_model_spec(model_type)
+    _parse_dtype(dtype)
+    if language is not None and version == "multilingual_v2":
+        LanguageEmbedding(default_tag=language)
     explicit_repo = repo_id is not None
     if repo_id is None:
         repo_id = REPOS[canonical]
@@ -171,11 +209,13 @@ def load_model(
     if explicit_repo:
         detected_version = version
         detected_head = head_type
-        if "encoder.encoder_embed.conv1.weight" in weights:
+        if "language_embedding.weight" in weights or cfg.get("version") == "multilingual_v2":
+            detected_version = "multilingual_v2"
+        elif "encoder.encoder_embed.conv1.weight" in weights:
             detected_version = "v4"
         elif "encoder.pre_encode.conv1.weight" in weights:
             detected_version = "v3"
-        elif cfg.get("version") in ("v3", "v4"):
+        elif cfg.get("version") in ("v3", "v4", "multilingual_v2"):
             detected_version = cfg["version"]
         if "head.decoder_layers.weight" in weights:
             detected_head = "ctc"
@@ -191,7 +231,19 @@ def load_model(
             version = detected_version
             head_type = detected_head
 
-    model = GigaAMv4MLX(model_type=head_type) if version == "v4" else GigaAMMLX(model_type=head_type)
+    if language is not None and version != "multilingual_v2":
+        warnings.warn(
+            f"language='{language}' is only supported for multilingual_v2 models; ignoring.",
+            stacklevel=2,
+        )
+
+    if version == "multilingual_v2":
+        model = GigaAMMultilingualV2MLX(default_language=language)
+    elif version == "v4":
+        model = GigaAMv4MLX(model_type=head_type)
+    else:
+        model = GigaAMMLX(model_type=head_type)
+
     model.load_weights(_cast_weights(weights, dtype))
     mx.eval(model.parameters())
 
@@ -293,17 +345,19 @@ def transcribe(
     batch_size: int = 4,
     vad: Union[bool, GigaAMVADMLX] = False,
     vad_model: Optional[str] = None,
+    language: Optional[LanguageSpec] = None,
 ) -> str:
     """
     Transcribe an audio or video file of any duration.
 
     Args:
-        model: GigaAMMLX or GigaAMv4MLX model instance
+        model: GigaAMMLX, GigaAMv4MLX, or GigaAMMultilingualV2MLX model instance
         tokenizer: SentencePieceProcessor or CharTokenizer
         audio_path: Path to audio/video file (any format ffmpeg supports)
         batch_size: Number of chunks encoded/decoded in parallel
         vad: Enable Conformer VAD segmentation (bool or preloaded GigaAMVADMLX)
         vad_model: Optional path or HF repo ID for VAD weights
+        language: Optional language tag/mixture for Multilingual-v2 ("auto", "ru", "en", ...)
 
     Returns:
         Transcribed text
@@ -315,6 +369,7 @@ def transcribe(
         batch_size=batch_size,
         vad=vad,
         vad_model=vad_model,
+        language=language,
         verbose=False,
     )
     return " ".join(s["text"].strip() for s in segments if s["text"].strip())
