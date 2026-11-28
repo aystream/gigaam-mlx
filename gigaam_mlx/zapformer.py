@@ -805,15 +805,18 @@ class GigaAMStream:
     def set_language(self, language: Optional[LanguageSpec]) -> None:
         """Set target language tag/mixture (e.g. 'auto', 'ru', 'en', 'kk') and reset state."""
         self._warn_if_unsupported_language(language)
-        self.model.encode_language(language, 1)
-        self.language = language
-        self.reset()
+        self._reset_with_language(language)
 
     def reset(self) -> None:
-        lang_emb = self.model.encode_language(self.language, 1)
-        self.encoder_state = self.model.encoder.create_stream_state(
+        self._reset_with_language(self.language)
+
+    def _reset_with_language(self, language: Optional[LanguageSpec]) -> None:
+        lang_emb = self.model.encode_language(language, 1)
+        encoder_state = self.model.encoder.create_stream_state(
             self._chunk_size, STREAMING_LEFT_CONTEXT
         )
+        self.language = language
+        self.encoder_state = encoder_state
         self._lang_embedding = lang_emb
         self._wave = np.empty(0, dtype=np.float32)
         self._samples = 0

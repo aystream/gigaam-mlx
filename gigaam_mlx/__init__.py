@@ -25,7 +25,7 @@ from .zapformer import (
     V4_E2E_CTC_VOCAB,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 __all__ = [
     "GigaAMMLX",
@@ -112,22 +112,52 @@ def _find_weights_path(model_dir: str, canonical: str, version: str, head_type: 
     raise FileNotFoundError(f"Weights not found in {model_dir} (checked {candidates})")
 
 
-def _find_tokenizer_path(model_dir: str, canonical: str, version: str, head_type: str) -> str:
+def _find_tokenizer_path(
+    model_dir: str,
+    canonical: str,
+    version: str,
+    head_type: str,
+    *,
+    weights_path: Optional[str] = None,
+    cfg: Optional[dict] = None,
+) -> str:
     import os
 
-    candidates = [
-        f"tokenizer_{canonical}.model",
-        f"tokenizer_{version}_{head_type}.model",
-    ]
-    if version == "v3":
-        candidates.append(f"tokenizer_{head_type}.model")
-    candidates.extend(["e2e_tokenizer.model", "tokenizer.model"])
+    is_generic = weights_path is not None and os.path.basename(weights_path) == "weights.safetensors"
+    candidates: list[str] = []
 
-    for name in candidates:
+    if is_generic:
+        tok_cfg = cfg.get("tokenizer") if isinstance(cfg, dict) else None
+        if isinstance(tok_cfg, str) and tok_cfg.strip():
+            candidates.append(os.path.basename(tok_cfg))
+        candidates.extend(["tokenizer.model", "e2e_tokenizer.model"])
+        candidates.extend([
+            f"tokenizer_{canonical}.model",
+            f"tokenizer_{version}_{head_type}.model",
+        ])
+        if version == "v3":
+            candidates.append(f"tokenizer_{head_type}.model")
+    else:
+        if weights_path is not None:
+            base = os.path.basename(weights_path)
+            if base.startswith("weights_") and base.endswith(".safetensors"):
+                stem = base.removeprefix("weights_").removesuffix(".safetensors")
+                if stem:
+                    candidates.append(f"tokenizer_{stem}.model")
+        candidates.extend([
+            f"tokenizer_{canonical}.model",
+            f"tokenizer_{version}_{head_type}.model",
+        ])
+        if version == "v3":
+            candidates.append(f"tokenizer_{head_type}.model")
+        candidates.extend(["e2e_tokenizer.model", "tokenizer.model"])
+
+    ordered = list(dict.fromkeys(candidates))
+    for name in ordered:
         path = os.path.join(model_dir, name)
         if os.path.exists(path):
             return path
-    raise FileNotFoundError(f"Tokenizer not found in {model_dir} (checked {candidates})")
+    raise FileNotFoundError(f"Tokenizer not found in {model_dir} (checked {ordered})")
 
 
 def _parse_dtype(dtype: Optional[Union[str, mx.Dtype]]) -> mx.Dtype:
@@ -184,9 +214,9 @@ def load_model(
 
     canonical, version, head_type = _resolve_model_spec(model_type)
     _parse_dtype(dtype)
-    if language is not None and version == "multilingual_v2":
-        LanguageEmbedding(default_tag=language)
     explicit_repo = repo_id is not None
+    if language is not None and (version == "multilingual_v2" or explicit_repo):
+        LanguageEmbedding(default_tag=language)
     if repo_id is None:
         repo_id = REPOS[canonical]
 
@@ -198,18 +228,21 @@ def load_model(
 
     weights_path = _find_weights_path(model_dir, canonical, version, head_type)
     weights = mx.load(weights_path)
+    is_generic_weights = os.path.basename(weights_path) == "weights.safetensors"
 
     cfg = {}
-    cfg_path = os.path.join(model_dir, "config.json")
-    if os.path.exists(cfg_path):
-        with open(cfg_path, encoding="utf-8") as f:
-            cfg = json.load(f)
+    if is_generic_weights:
+        cfg_path = os.path.join(model_dir, "config.json")
+        if os.path.exists(cfg_path):
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = json.load(f)
 
-    # Auto-detect architecture when pointing at a custom repo_id/local directory
+    # Auto-detect architecture when pointing at a custom repo_id/local directory.
+    # Prefer decisive tensor keys over generic config.json hints.
     if explicit_repo:
         detected_version = version
         detected_head = head_type
-        if "language_embedding.weight" in weights or cfg.get("version") == "multilingual_v2":
+        if "language_embedding.weight" in weights:
             detected_version = "multilingual_v2"
         elif "encoder.encoder_embed.conv1.weight" in weights:
             detected_version = "v4"
@@ -231,6 +264,12 @@ def load_model(
             version = detected_version
             head_type = detected_head
 
+    resolved_canonical = (
+        "multilingual_v2_rnnt"
+        if version == "multilingual_v2"
+        else f"{version}_e2e_{head_type}"
+    )
+
     if language is not None and version != "multilingual_v2":
         warnings.warn(
             f"language='{language}' is only supported for multilingual_v2 models; ignoring.",
@@ -251,9 +290,23 @@ def load_model(
         vocab = cfg.get("vocabulary") if cfg.get("version") == "v4" else None
         tokenizer = CharTokenizer(vocab if vocab else V4_E2E_CTC_VOCAB)
     else:
-        tokenizer_path = _find_tokenizer_path(model_dir, canonical, version, head_type)
+        tokenizer_path = _find_tokenizer_path(
+            model_dir,
+            resolved_canonical,
+            version,
+            head_type,
+            weights_path=weights_path,
+            cfg=cfg,
+        )
         tokenizer = SentencePieceProcessor()
         tokenizer.load(tokenizer_path)
+        expected_vocab = model.num_classes - 1
+        actual_vocab = tokenizer.get_piece_size()
+        if actual_vocab != expected_vocab:
+            raise ValueError(
+                f"Tokenizer '{tokenizer_path}' has {actual_vocab} pieces, expected "
+                f"{expected_vocab} for {version}_{head_type} ({weights_path})."
+            )
 
     return model, tokenizer
 

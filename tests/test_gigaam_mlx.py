@@ -1,5 +1,6 @@
 """Unit and parity tests for gigaam-mlx (batched inference, word timestamps, MLX VAD)."""
 
+from collections.abc import Mapping
 import contextlib
 import io
 import json
@@ -7,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+import warnings
 import wave
 from unittest import mock
 
@@ -17,7 +19,9 @@ from gigaam_mlx import (
     CharTokenizer,
     GigaAMMultilingualV2MLX,
     GigaAMVADMLX,
+    GigaAMv4MLX,
     LanguageEmbedding,
+    LanguageFiLM,
     MULTILINGUAL_V2_LANGUAGES,
     VAD_REPO,
     compute_frame_shift,
@@ -534,11 +538,26 @@ class TestMultilingualV2(unittest.TestCase):
             {"ru": float("nan")},
             {"ru": float("inf")},
             {"ru": float("inf"), "en": 1.0},
+            {"ru": 10**400},
+            '{"ru": ' + ("9" * 400) + "}",
+            {"ru": True},
+            {"ru": np.bool_(True)},
             {1: 1.0},
             '["ru", 1]',
         ):
             with self.assertRaises(ValueError):
                 emb._vector(bad)  # type: ignore[arg-type]
+
+        with warnings.catch_warnings(record=True) as caught_warn:
+            warnings.simplefilter("always", RuntimeWarning)
+            v_large = emb._vector({"ru": 1e38, "en": 1e38})
+        self.assertEqual([w for w in caught_warn if issubclass(w.category, RuntimeWarning)], [])
+        self.assertAlmostEqual(float(v_large[emb.slots["ru"]]), 0.5, places=6)
+        self.assertAlmostEqual(float(v_large[emb.slots["en"]]), 0.5, places=6)
+
+        film = LanguageFiLM([16], embedding_dim=8, every_n=1)
+        out_f16 = film(mx.zeros((1, 4, 16), dtype=mx.float16), 0, mx.zeros((1, 8), dtype=mx.float32))
+        self.assertEqual(out_f16.dtype, mx.float16)
 
         with self.assertRaises(ValueError):
             emb.encode_tags(["ru", "en"], batch_size=3)
@@ -557,15 +576,11 @@ class TestMultilingualV2(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_model("multilingual", language="bogus")
             with self.assertRaises(ValueError):
+                load_model("ctc", repo_id="some/repo", language="bogus")
+            with self.assertRaises(ValueError):
                 load_model("multilingual", language=["ru", "en"])
             with self.assertRaises(ValueError):
                 load_model("ctc", dtype="int8")
-
-        with mock.patch("gigaam_mlx.load_model", side_effect=AssertionError("Should fail fast")):
-            with self.assertRaises(ValueError):
-                transcribe_file("nonexistent.wav", model_type="multilingual", language="bogus")
-            with self.assertRaises(ValueError):
-                transcribe_file("nonexistent.wav", model_type="multilingual", language=["ru"])
 
         with (
             mock.patch(
@@ -573,16 +588,37 @@ class TestMultilingualV2(unittest.TestCase):
                 side_effect=AssertionError("Should fail fast"),
             ),
             mock.patch("gigaam_mlx.load_model", side_effect=AssertionError("Should fail fast")),
-            mock.patch.object(
-                sys,
-                "argv",
-                ["gigaam-mlx", "nonexistent.wav", "--model-type", "multilingual", "--language", "bogus", "--vad"],
-            ),
-            contextlib.redirect_stderr(io.StringIO()),
         ):
-            with self.assertRaises(SystemExit) as cm:
-                cli_main()
-            self.assertNotEqual(cm.exception.code, 0)
+            with self.assertRaises(ValueError):
+                transcribe_file("nonexistent.wav", model_type="multilingual", language="bogus")
+            with self.assertRaises(ValueError):
+                transcribe_file(
+                    "nonexistent.wav",
+                    model_type="ctc",
+                    repo_id=LOCAL_MODEL_DIR,
+                    language="bogus",
+                    vad=True,
+                )
+            with self.assertRaises(ValueError):
+                transcribe_file("nonexistent.wav", model_type="multilingual", language=["ru"])
+
+        for extra_argv in (
+            ["--model-type", "multilingual", "--language", "bogus", "--vad"],
+            ["--model", LOCAL_MODEL_DIR, "--language", "bogus", "--vad"],
+            ["--model-type", "multilingual", "--language", '{"ru": ' + ("9" * 400) + "}"],
+        ):
+            with (
+                mock.patch(
+                    "gigaam_mlx.transcribe._resolve_vad_instance",
+                    side_effect=AssertionError("Should fail fast"),
+                ),
+                mock.patch("gigaam_mlx.load_model", side_effect=AssertionError("Should fail fast")),
+                mock.patch.object(sys, "argv", ["gigaam-mlx", "nonexistent.wav", *extra_argv]),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    cli_main()
+                self.assertNotEqual(cm.exception.code, 0)
 
     def test_multilingual_conditioning_streaming_and_fp16(self) -> None:
         if not os.path.isfile(TEST_AUDIO_PATH):
@@ -640,16 +676,48 @@ class TestMultilingualV2(unittest.TestCase):
             self.assertLessEqual(w["end"], max_dur)
             prev = w["start"]
 
-        # Atomic set_language: invalid language must not corrupt stream state
+        # Atomic set_language: invalid language or mid-reset failure must not corrupt state
         pre_state = s_words.encoder_state
+        pre_emb = s_words._lang_embedding
         pre_text = s_words.text
         pre_words = s_words.words
         with self.assertRaises(ValueError):
             s_words.set_language("bogus")
         self.assertEqual(s_words.language, "ru")
         self.assertIs(s_words.encoder_state, pre_state)
+        self.assertIs(s_words._lang_embedding, pre_emb)
         self.assertEqual(s_words.text, pre_text)
         self.assertEqual(s_words.words, pre_words)
+
+        with mock.patch.object(
+            model.encoder, "create_stream_state", side_effect=RuntimeError("state failure")
+        ):
+            with self.assertRaises(RuntimeError):
+                s_words.set_language("en")
+        self.assertEqual(s_words.language, "ru")
+        self.assertIs(s_words.encoder_state, pre_state)
+        self.assertIs(s_words._lang_embedding, pre_emb)
+
+        class _SingleReadMapping(Mapping):
+            def __init__(self):
+                self._reads = 0
+
+            def __iter__(self):
+                self._reads += 1
+                if self._reads > 1:
+                    raise RuntimeError("mapping read more than once")
+                yield "kk"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                if key == "kk":
+                    return 1.0
+                raise KeyError(key)
+
+        s_words.set_language(_SingleReadMapping())
+        self.assertEqual(s_words._words, [])
 
         s_words.set_language("en")
         self.assertEqual(s_words.text, "")
@@ -816,6 +884,67 @@ class TestMultilingualV2(unittest.TestCase):
             self.assertTrue(data["text"])
             self.assertGreater(len(data["segments"]), 0)
             self.assertIn("words", data["segments"][0])
+
+    def test_mixed_directory_and_tokenizer_binding(self) -> None:
+        if not (_has_local_variant("multilingual_v2_rnnt") and _has_local_variant("v4_e2e_rnnt")):
+            self.skipTest("Requires local multilingual_v2_rnnt and v4_e2e_rnnt weights")
+
+        ml_w = os.path.join(LOCAL_MODEL_DIR, "weights_multilingual_v2_rnnt.safetensors")
+        ml_t = os.path.join(LOCAL_MODEL_DIR, "tokenizer_multilingual_v2_rnnt.model")
+        v4_w = os.path.join(LOCAL_MODEL_DIR, "weights_v4_e2e_rnnt.safetensors")
+        v4_t = os.path.join(LOCAL_MODEL_DIR, "tokenizer_v4_e2e_rnnt.model")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.symlink(ml_w, os.path.join(tmp, "weights.safetensors"))
+            os.symlink(ml_t, os.path.join(tmp, "tokenizer.model"))
+            os.symlink(v4_w, os.path.join(tmp, "weights_v4_e2e_rnnt.safetensors"))
+            os.symlink(v4_t, os.path.join(tmp, "tokenizer_v4_e2e_rnnt.model"))
+            with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "model_type": "gigaam_mlx",
+                        "version": "multilingual_v2",
+                        "tokenizer": "tokenizer.model",
+                    },
+                    f,
+                )
+
+            # Generic multilingual config.json must not override named v4 weights
+            m_v4, t_v4 = load_model("rnnt", repo_id=tmp)
+            self.assertIsInstance(m_v4, GigaAMv4MLX)
+            self.assertNotIsInstance(m_v4, GigaAMMultilingualV2MLX)
+            self.assertEqual(t_v4.get_piece_size(), 1024)
+
+            # Removing named v4 weights falls back to generic multilingual + binds 4026-piece tokenizer
+            os.unlink(os.path.join(tmp, "weights_v4_e2e_rnnt.safetensors"))
+            with self.assertWarns(UserWarning):
+                m_ml, t_ml = load_model("rnnt", repo_id=tmp)
+            self.assertIsInstance(m_ml, GigaAMMultilingualV2MLX)
+            self.assertEqual(t_ml.get_piece_size(), 4026)
+
+            # Custom tokenizer filename in config.json must be respected
+            custom_tok = os.path.join(tmp, "custom.model")
+            os.rename(os.path.join(tmp, "tokenizer.model"), custom_tok)
+            with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "model_type": "gigaam_mlx",
+                        "version": "multilingual_v2",
+                        "tokenizer": "custom.model",
+                    },
+                    f,
+                )
+            m_custom, t_custom = load_model("multilingual", repo_id=tmp)
+            self.assertIsInstance(m_custom, GigaAMMultilingualV2MLX)
+            self.assertEqual(t_custom.get_piece_size(), 4026)
+
+            # Mismatched tokenizer vocabulary size must raise ValueError cleanly
+            os.unlink(custom_tok)
+            os.symlink(v4_t, os.path.join(tmp, "tokenizer.model"))
+            with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"model_type": "gigaam_mlx", "version": "multilingual_v2"}, f)
+            with self.assertRaises(ValueError):
+                load_model("multilingual", repo_id=tmp)
 
 
 if __name__ == "__main__":

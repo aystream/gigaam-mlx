@@ -9,7 +9,7 @@
 [![HuggingFace VAD](https://img.shields.io/badge/%F0%9F%A4%97-GigaAM--VAD-yellow)](https://huggingface.co/aystream/GigaAM-VAD-mlx)
 [![arXiv](https://img.shields.io/badge/arXiv-2506.01192-b31b1b.svg)](https://arxiv.org/abs/2506.01192)
 
-> Fast speech recognition across **21 languages** on Apple Silicon — **up to 463x realtime**
+> Fast speech recognition across **21 languages** on Apple Silicon — **up to 463x realtime (v4 CTC FP16) / 146x (Multilingual-v2 FP16)**
 
 Pure MLX port of [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) (Zapformer, 235M–236M params), [GigaAM-Multilingual-v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) (Zapformer, 771M active MLX params / 21 languages with FiLM & late-fusion language conditioning), [GigaAM-v3](https://github.com/salute-developers/GigaAM) (Conformer, 220M–222M params), and **GigaAM Conformer VAD** (1.33M params). Supports **batched variable-length transcription**, **word-level timestamps** (offline & streaming), **VAD speech segmentation**, **language conditioning**, and **real-time streaming (160 / 320 / 640 ms)**, producing **punctuated, normalized text** with **zero PyTorch runtime dependency**.
 

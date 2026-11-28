@@ -168,7 +168,7 @@ def transcribe_file(
             from . import _resolve_model_spec
 
             _, resolved_version, _ = _resolve_model_spec(model_type)
-            if resolved_version == "multilingual_v2":
+            if resolved_version == "multilingual_v2" or repo_id is not None:
                 LanguageEmbedding(default_tag=language)
         elif getattr(model, "language_embedding", None) is not None:
             LanguageEmbedding(default_tag=language)
@@ -384,10 +384,7 @@ def main():
     if args.batch_size < 1:
         parser.error(f"--batch-size must be >= 1, got {args.batch_size}")
 
-    from . import _resolve_model_spec
-
-    _, resolved_version, _ = _resolve_model_spec(args.model_type)
-    if args.language is not None and resolved_version == "multilingual_v2":
+    if args.language is not None:
         try:
             LanguageEmbedding(default_tag=args.language)
         except ValueError as exc:

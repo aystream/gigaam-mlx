@@ -93,7 +93,7 @@ class LanguageEmbedding(nn.Module):
         if not tag:
             raise ValueError("Language specification cannot be empty.")
 
-        vec = np.zeros(self.num_slots, dtype=np.float32)
+        vec = [0.0] * self.num_slots
         for raw_code, value in tag.items():
             if not isinstance(raw_code, str):
                 raise ValueError(f"Language code must be a string, got {raw_code!r}")
@@ -103,13 +103,13 @@ class LanguageEmbedding(nn.Module):
             if code not in self.slots:
                 valid = ", ".join(["auto", *self.languages])
                 raise ValueError(f"Unknown language '{raw_code}'. Choose from: {valid}")
-            if isinstance(value, bool):
+            if isinstance(value, (bool, np.bool_)):
                 raise ValueError(
                     f"Language weight for '{raw_code}' must be finite and >= 0, got {value!r}"
                 )
             try:
                 weight = float(value)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(
                     f"Language weight for '{raw_code}' must be finite and >= 0, got {value!r}"
                 ) from exc
@@ -119,10 +119,10 @@ class LanguageEmbedding(nn.Module):
                 )
             vec[self.slots[code]] += weight
 
-        total = float(vec.sum())
+        total = sum(vec)
         if not math.isfinite(total) or total <= 0.0:
             raise ValueError("Language weights must sum to a finite value > 0.")
-        return vec / total
+        return np.asarray([v / total for v in vec], dtype=np.float32)
 
     def encode_tags(
         self,
@@ -182,9 +182,9 @@ class LanguageFiLM(nn.Module):
         proj = self.projections.get(f"layer_{index}")
         if proj is None:
             return hidden
-        params = proj(embedding.astype(hidden.dtype))
+        params = proj(embedding.astype(hidden.dtype)).astype(hidden.dtype)
         gamma, beta = mx.split(params[:, None, :], 2, axis=-1)
-        return hidden * (1.0 + gamma) + beta
+        return (hidden * (1.0 + gamma) + beta).astype(hidden.dtype)
 
 
 class LanguageLateFusion(nn.Module):
